@@ -1,0 +1,13 @@
+.venv/
+.pip-cache/
+.pytest_cache/
+__pycache__/
+*.pyc
+config/*.json
+config/*.txt
+local_bundle/
+models/buffalo_sc.zip
+models/buffalo_sc/
+scans/
+.vercel/
+.env

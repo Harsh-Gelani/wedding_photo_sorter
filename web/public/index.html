@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Wedding Photo Finder</title>
+  <link rel="stylesheet" href="/styles.css" />
+  <script src="https://cdn.jsdelivr.net/npm/onnxruntime-web@1.20.1/dist/ort.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/fflate@0.8.2/umd/index.js"></script>
+</head>
+<body>
+  <div class="wrap">
+    <header class="header">
+      <div>
+        <div class="brand-tag">Private Wedding Function Gallery</div>
+        <h1 id="fnTitle">Loading function...</h1>
+      </div>
+      <div class="meta-pill" id="fnMeta">Checking link...</div>
+    </header>
+
+    <section id="scanView" class="card scan-card">
+      <h2>Find Your Photos by Face Scan</h2>
+      <p class="sub">Your selfie stays on your phone—face matching runs inside your browser, and only photos matching your face are loaded.</p>
+
+      <div class="btn-row">
+        <button id="startCamBtn" class="btn btn-primary" type="button">Take Selfie (Camera)</button>
+        <label class="btn" for="selfieInput">
+          Upload Selfie
+          <input id="selfieInput" type="file" accept="image/*" hidden />
+        </label>
+      </div>
+
+      <div id="cameraBox" class="camera-box hidden">
+        <video id="camPreview" autoplay playsinline muted></video>
+        <div class="btn-row">
+          <button id="captureBtn" class="btn btn-primary" type="button">Capture &amp; Match</button>
+          <button id="stopCamBtn" class="btn" type="button">Cancel</button>
+        </div>
+      </div>
+
+      <div id="statusBox" class="status-box hidden"></div>
+    </section>
+
+    <section id="galleryView" class="hidden">
+      <div class="toolbar">
+        <div class="toolbar-group">
+          <strong id="matchSummary">0 photos matched</strong>
+          <button id="rescanBtn" class="btn" type="button">Scan Another Face</button>
+        </div>
+        <div class="toolbar-group">
+          <label class="sensitivity" for="thresholdRange">
+            Match sensitivity
+            <input id="thresholdRange" type="range" min="0.25" max="0.52" step="0.01" value="0.36" />
+            <span id="thresholdVal">0.36</span>
+          </label>
+          <button id="selectAllBtn" class="btn" type="button">Select All</button>
+          <button id="clearSelBtn" class="btn" type="button">Clear</button>
+        </div>
+      </div>
+
+      <div id="emptyMatches" class="card scan-card hidden">
+        <h2>No matching photos found</h2>
+        <p class="sub">Try lowering the match sensitivity slider slightly, or scan a clearer front-facing selfie.</p>
+      </div>
+
+      <div id="galleryGrid" class="gallery-grid"></div>
+    </section>
+  </div>
+
+  <div id="stickyBar" class="sticky-bar hidden">
+    <strong id="selectedCount">0 selected</strong>
+    <button id="dlSmallerBtn" class="btn" type="button">Download Smaller</button>
+    <button id="dlOriginalBtn" class="btn btn-primary" type="button">Download Original</button>
+    <span id="dlProgress" class="sub" style="margin:0;"></span>
+  </div>
+
+  <div id="lightbox" class="modal-backdrop hidden">
+    <div class="lightbox-box">
+      <img id="lightboxImg" alt="Matched wedding photo preview" />
+      <div class="btn-row">
+        <button id="lbPrev" class="btn" type="button">Prev</button>
+        <button id="lbSelect" class="btn" type="button">Select</button>
+        <button id="lbDlSmall" class="btn" type="button">Smaller</button>
+        <button id="lbDlOrig" class="btn btn-primary" type="button">Original</button>
+        <button id="lbNext" class="btn" type="button">Next</button>
+        <button id="lbClose" class="btn" type="button">Close</button>
+      </div>
+    </div>
+  </div>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>
