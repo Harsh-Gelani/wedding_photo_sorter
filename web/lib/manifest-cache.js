@@ -17,7 +17,7 @@ export async function getVerifiedManifest(token, config) {
 
   const cacheKey = `${config.localBundleDir || 'drive'}:${manifestId}`;
   const cached = manifestCache.get(cacheKey);
-  if (cached && Date.now() - cached.loadedAt < 300_000) {
+  if (cached && Date.now() - cached.loadedAt < 60_000) {
     return cached;
   }
 

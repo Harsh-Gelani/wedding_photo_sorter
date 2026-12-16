@@ -16,7 +16,7 @@ export async function GET(request) {
     const stream = await fetchDriveStream(manifest.indexDriveId, config, { kind: 'index' });
     const headers = {
       'Content-Type': 'application/octet-stream',
-      'Cache-Control': 'public, max-age=300, s-maxage=86400, stale-while-revalidate=604800',
+      'Cache-Control': 'public, max-age=60, s-maxage=60, stale-while-revalidate=300',
     };
     if (stream.contentLength) headers['Content-Length'] = stream.contentLength;
     return new Response(stream.body, { status: 200, headers });

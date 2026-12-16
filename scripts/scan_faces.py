@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import fnmatch
+import hashlib
 import json
 import struct
 import sys
@@ -177,22 +178,64 @@ class ArcFaceRecognizer:
 def _is_excluded(path: Path, root: Path, exclude_patterns: list[str]) -> bool:
     if not exclude_patterns:
         return False
-    parts = path.relative_to(root).parts[:-1]
-    return any(fnmatch.fnmatch(part, pat) for part in parts for pat in exclude_patterns)
+    parts = [p.lower() for p in path.relative_to(root).parts[:-1]]
+    pats = [pat.lower() for pat in exclude_patterns]
+    return any(fnmatch.fnmatch(part, pat) for part in parts for pat in pats)
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
 
 
 def find_photos(
     include_dirs: list[Path],
     recursive: bool = False,
     exclude_patterns: list[str] | None = None,
+    dedupe: bool = False,
+    skip_name_sizes: set[tuple[str, int]] | None = None,
+    skip_existing_by_size: dict[int, list[Path]] | None = None,
 ) -> list[Path]:
     photos: list[Path] = []
     patterns = exclude_patterns or []
+    by_size: dict[int, list[Path]] = {}
+    seen_hashes: set[str] = set()
+    existing_hashes_by_size: dict[int, set[str]] = {}
+    name_sizes = skip_name_sizes or set()
+    existing_by_size = skip_existing_by_size or {}
+
     for folder in include_dirs:
         it = sorted(folder.rglob("*")) if recursive else sorted(folder.iterdir())
         for p in it:
-            if p.is_file() and p.suffix.lower() in IMAGE_EXTS and not _is_excluded(p, folder, patterns):
-                photos.append(p)
+            if not (p.is_file() and p.suffix.lower() in IMAGE_EXTS and not _is_excluded(p, folder, patterns)):
+                continue
+            sz = p.stat().st_size if (dedupe or name_sizes or existing_by_size) else 0
+            if name_sizes and (p.name.lower(), sz) in name_sizes:
+                continue
+            cur_h: str | None = None
+            if sz in existing_by_size:
+                if sz not in existing_hashes_by_size:
+                    existing_hashes_by_size[sz] = {
+                        _sha256_file(ep) for ep in existing_by_size[sz] if ep.exists()
+                    }
+                if existing_hashes_by_size[sz]:
+                    cur_h = _sha256_file(p)
+                    if cur_h in existing_hashes_by_size[sz]:
+                        continue
+            if dedupe:
+                candidates = by_size.setdefault(sz, [])
+                if candidates:
+                    for prev in candidates:
+                        seen_hashes.add(_sha256_file(prev))
+                    cur_h = cur_h or _sha256_file(p)
+                    if cur_h in seen_hashes:
+                        continue
+                    seen_hashes.add(cur_h)
+                candidates.append(p)
+            photos.append(p)
     return photos
 
 
@@ -233,12 +276,13 @@ def scan_folder(
     det_thresh: float = 0.5,
     recursive: bool = False,
     exclude_patterns: list[str] | None = None,
+    dedupe: bool = False,
 ) -> dict:
     out_dir.mkdir(parents=True, exist_ok=True)
     det = SCRFDDetector(model_dir / "det_500m.onnx")
     rec = ArcFaceRecognizer(model_dir / "w600k_mbf.onnx")
 
-    photos = find_photos(include_dirs, recursive=recursive, exclude_patterns=exclude_patterns)
+    photos = find_photos(include_dirs, recursive=recursive, exclude_patterns=exclude_patterns, dedupe=dedupe)
     if not photos:
         raise RuntimeError(f"No photos found in {[str(d) for d in include_dirs]}")
 
@@ -321,6 +365,169 @@ def scan_folder(
     return manifest
 
 
+def scan_photos_append(
+    source_root: Path,
+    include_dirs: list[Path],
+    model_dir: Path,
+    out_dir: Path,
+    det_thresh: float = 0.5,
+    recursive: bool = False,
+    exclude_patterns: list[str] | None = None,
+) -> tuple[dict, int]:
+    manifest_path = out_dir / "manifest.json"
+    face_map_path = out_dir / "face_map.json"
+    f32_path = out_dir / "embeddings.f32.bin"
+    if not manifest_path.exists() or not face_map_path.exists():
+        raise FileNotFoundError(f"Existing scan missing in {out_dir}")
+
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    face_map = json.loads(face_map_path.read_text(encoding="utf-8"))["faces"]
+    photo_records: list[dict] = manifest["photos"]
+    emb_existing = (
+        np.fromfile(f32_path, dtype=np.float32).reshape(-1, 512)
+        if f32_path.exists() and f32_path.stat().st_size > 0
+        else np.zeros((0, 512), dtype=np.float32)
+    )
+
+    skip_name_sizes = {(p["filename"].lower(), int(p["size_bytes"])) for p in photo_records}
+    skip_existing_by_size: dict[int, list[Path]] = {}
+    for p in photo_records:
+        skip_existing_by_size.setdefault(int(p["size_bytes"]), []).append(Path(p["full_path"]))
+
+    new_photos = find_photos(
+        include_dirs,
+        recursive=recursive,
+        exclude_patterns=exclude_patterns,
+        dedupe=True,
+        skip_name_sizes=skip_name_sizes,
+        skip_existing_by_size=skip_existing_by_size,
+    )
+    if not new_photos:
+        return manifest, 0
+
+    ckpt_path = out_dir / "append_checkpoint.jsonl"
+    done_by_path: dict[str, dict] = {}
+    if ckpt_path.exists():
+        for line in ckpt_path.read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            rec = json.loads(line)
+            done_by_path[rec["full_path"]] = rec
+
+    det = None
+    rec_model = None
+    t0 = time.time()
+    next_photo_id = (max(p["id"] for p in photo_records) + 1) if photo_records else 0
+    next_emb_idx = len(emb_existing)
+    new_embeddings: list[np.ndarray] = []
+
+    with ckpt_path.open("a", encoding="utf-8") as ckpt_fh:
+        for idx, path in enumerate(new_photos, start=1):
+            key = str(path)
+            cached = done_by_path.get(key)
+            if cached is None:
+                if det is None:
+                    det = SCRFDDetector(model_dir / "det_500m.onnx")
+                    rec_model = ArcFaceRecognizer(model_dir / "w600k_mbf.onnx")
+                img = load_image_bgr(path)
+                h, w = img.shape[:2]
+                bboxes, kpss = det.detect(img, det_thresh=det_thresh)
+                faces_raw = []
+                for f_idx in range(len(bboxes)):
+                    aligned = rec_model.align(img, kpss[f_idx])
+                    emb = rec_model.embed(aligned)
+                    faces_raw.append(
+                        {
+                            "face_idx": f_idx,
+                            "bbox": [round(float(x), 2) for x in bboxes[f_idx, :4]],
+                            "score": round(float(bboxes[f_idx, 4]), 4),
+                            "kps": [[round(float(x), 2) for x in pt] for pt in kpss[f_idx]],
+                            "emb": [float(x) for x in emb],
+                        }
+                    )
+                try:
+                    rel = path.relative_to(source_root).as_posix()
+                except ValueError:
+                    rel = path.name
+                cached = {
+                    "relative_path": rel,
+                    "full_path": key,
+                    "function_folder": rel.split("/")[0],
+                    "filename": path.name,
+                    "width": int(w),
+                    "height": int(h),
+                    "size_bytes": path.stat().st_size,
+                    "faces_raw": faces_raw,
+                }
+                ckpt_fh.write(json.dumps(cached) + "\n")
+                if idx % 50 == 0 or idx == len(new_photos):
+                    ckpt_fh.flush()
+                    print(f"SCANNED_APPEND {idx}/{len(new_photos)} new photos", flush=True)
+
+            photo_id = next_photo_id
+            next_photo_id += 1
+            faces_meta = []
+            for f in cached["faces_raw"]:
+                emb_arr = np.asarray(f["emb"], dtype=np.float32)
+                new_embeddings.append(emb_arr)
+                emb_idx = next_emb_idx
+                next_emb_idx += 1
+                faces_meta.append(
+                    {
+                        "face_idx": f["face_idx"],
+                        "embedding_idx": emb_idx,
+                        "bbox": f["bbox"],
+                        "score": f["score"],
+                        "kps": f["kps"],
+                    }
+                )
+                face_map.append({"embedding_idx": emb_idx, "photo_id": photo_id, "face_idx": f["face_idx"]})
+
+            photo_records.append(
+                {
+                    "id": photo_id,
+                    "relative_path": cached["relative_path"],
+                    "full_path": cached["full_path"],
+                    "function_folder": cached["function_folder"],
+                    "filename": cached["filename"],
+                    "width": cached["width"],
+                    "height": cached["height"],
+                    "size_bytes": cached["size_bytes"],
+                    "face_count": len(faces_meta),
+                    "faces": faces_meta,
+                }
+            )
+
+    emb_added = (
+        np.vstack(new_embeddings).astype(np.float32)
+        if new_embeddings
+        else np.zeros((0, 512), dtype=np.float32)
+    )
+    emb_matrix = np.vstack([emb_existing, emb_added]) if len(emb_existing) or len(emb_added) else np.zeros((0, 512), dtype=np.float32)
+    assert not np.isnan(emb_matrix).any(), "NaN in embeddings"
+    if len(emb_matrix) > 0:
+        norms = np.linalg.norm(emb_matrix, axis=1)
+        assert np.allclose(norms, 1.0, atol=1e-4), f"Bad embedding norms: {norms.min()}..{norms.max()}"
+
+    emb_matrix.tofile(f32_path)
+    emb_matrix.astype("<f2").tofile(out_dir / "embeddings.f16.bin")
+    write_index_bin(out_dir / "index.bin", [f["photo_id"] for f in face_map], emb_matrix)
+
+    manifest["scanned_at"] = datetime.now(timezone.utc).isoformat()
+    manifest["total_photos"] = len(photo_records)
+    manifest["photos_with_faces"] = sum(1 for p in photo_records if p["face_count"] > 0)
+    manifest["total_faces"] = len(face_map)
+    manifest["elapsed_sec"] = round(float(manifest.get("elapsed_sec", 0)) + (time.time() - t0), 2)
+    manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    face_map_path.write_text(
+        json.dumps({"dim": 512, "total_faces": len(face_map), "faces": face_map}, indent=2),
+        encoding="utf-8",
+    )
+    if ckpt_path.exists():
+        ckpt_path.unlink()
+    return manifest, len(new_photos)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--source-root", required=True)
@@ -330,6 +537,7 @@ def main() -> int:
     parser.add_argument("--det-thresh", type=float, default=0.5)
     parser.add_argument("--recursive", action="store_true")
     parser.add_argument("--exclude-dirs", nargs="*", default=[])
+    parser.add_argument("--dedupe", action="store_true")
     args = parser.parse_args()
 
     try:
@@ -341,6 +549,7 @@ def main() -> int:
             det_thresh=args.det_thresh,
             recursive=args.recursive,
             exclude_patterns=args.exclude_dirs,
+            dedupe=args.dedupe,
         )
     except RuntimeError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)

@@ -12,7 +12,9 @@ import os
 import re
 import shutil
 import sys
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -107,11 +109,10 @@ def retry_call(fn, retries: int = 5):
             delay = min(delay * 2.0, 20.0)
 
 
-def get_drive_service(client_secret: Path, token_file: Path):
+def get_drive_creds(client_secret: Path, token_file: Path):
     from google.auth.transport.requests import Request
     from google.oauth2.credentials import Credentials
     from google_auth_oauthlib.flow import InstalledAppFlow
-    from googleapiclient.discovery import build
 
     creds = None
     if token_file.exists():
@@ -129,6 +130,13 @@ def get_drive_service(client_secret: Path, token_file: Path):
             creds = flow.run_local_server(port=0)
         token_file.parent.mkdir(parents=True, exist_ok=True)
         token_file.write_text(creds.to_json(), encoding="utf-8")
+    return creds
+
+
+def get_drive_service(client_secret: Path, token_file: Path):
+    from googleapiclient.discovery import build
+
+    creds = get_drive_creds(client_secret, token_file)
     return build("drive", "v3", credentials=creds, cache_discovery=False)
 
 
@@ -155,7 +163,12 @@ def drive_upload_file(service, local_path: Path, drive_name: str, parent_id: str
 
     mime, _ = mimetypes.guess_type(local_path.name)
     mime = mime or "application/octet-stream"
-    media = MediaFileUpload(str(local_path), mimetype=mime, resumable=True, chunksize=8 * 1024 * 1024)
+    size = local_path.stat().st_size
+    # Use single multipart POST for small files (previews) and 32MB chunks for large originals
+    if size <= 5 * 1024 * 1024 and not existing_id:
+        media = MediaFileUpload(str(local_path), mimetype=mime, resumable=False)
+    else:
+        media = MediaFileUpload(str(local_path), mimetype=mime, resumable=True, chunksize=32 * 1024 * 1024)
     if existing_id:
         res = retry_call(lambda: service.files().update(fileId=existing_id, media_body=media, fields="id").execute())
         return res["id"]
@@ -203,7 +216,28 @@ def run_publish(args: argparse.Namespace) -> int:
     model_dir = Path(args.model_dir)
     if not (model_dir / "det_500m.onnx").exists():
         model_dir = PROJECT_ROOT / "web" / "public" / "models"
-    if args.photos_dir and (args.rescan or not (scan_dir / "manifest.json").exists()):
+
+    state_path = work_dir / "upload_state.json"
+    existing_state = json.loads(state_path.read_text(encoding="utf-8")) if state_path.exists() else {}
+    existing_uploaded = existing_state.get("uploaded", {})
+
+    if args.append:
+        if not args.photos_dir:
+            raise ValueError("--photos-dir is required with --append")
+        if not (scan_dir / "manifest.json").exists() or not state_path.exists():
+            raise FileNotFoundError(f"--append requires existing scan/manifest.json and upload_state.json in {work_dir}")
+        photos_dir = Path(args.photos_dir)
+        _, added_count = scan_faces.scan_photos_append(
+            source_root=photos_dir,
+            include_dirs=[photos_dir],
+            model_dir=model_dir,
+            out_dir=scan_dir,
+            det_thresh=args.det_thresh,
+            recursive=args.recursive,
+            exclude_patterns=args.exclude_dirs,
+        )
+        print(f"APPEND_SCAN_DONE added_photos={added_count}", flush=True)
+    elif args.photos_dir and (args.rescan or not (scan_dir / "manifest.json").exists()):
         photos_dir = Path(args.photos_dir)
         scan_faces.scan_folder(
             source_root=photos_dir,
@@ -213,6 +247,7 @@ def run_publish(args: argparse.Namespace) -> int:
             det_thresh=args.det_thresh,
             recursive=args.recursive,
             exclude_patterns=args.exclude_dirs,
+            dedupe=True,
         )
 
     if not (scan_dir / "manifest.json").exists():
@@ -222,15 +257,28 @@ def run_publish(args: argparse.Namespace) -> int:
     index_path = work_dir / "index.bin"
     scan_faces.write_index_bin(index_path, photo_ids, emb_matrix)
 
+    prev_meta_by_id: dict[int, dict] = {}
+    web_manifest_path = work_dir / "web_manifest.json"
+    if web_manifest_path.exists():
+        old_wm = json.loads(web_manifest_path.read_text(encoding="utf-8"))
+        prev_meta_by_id = {int(wp["id"]): wp for wp in old_wm.get("photos", [])}
+
     previews_dir = work_dir / "previews"
     photo_items = []
     for new_id, p in enumerate(selected_photos):
+        rec_state = existing_uploaded.get(str(new_id), {})
+        already_uploaded = ("o" in rec_state and "p" in rec_state)
         src_path = Path(p["full_path"])
-        if not src_path.exists():
-            raise FileNotFoundError(f"Original photo missing: {src_path}")
         prev_name = f"{new_id:05d}_{Path(p['filename']).stem}.jpg"
         prev_path = previews_dir / prev_name
-        pw, ph, psize = build_preview(src_path, prev_path, max_px=args.preview_max_px, quality=args.preview_quality)
+        if already_uploaded and (prev_path.exists() or new_id in prev_meta_by_id):
+            old_wp = prev_meta_by_id.get(new_id, {})
+            psize = prev_path.stat().st_size if prev_path.exists() else int(old_wp.get("ps", 0))
+            pw, ph = int(old_wp.get("w", p["width"])), int(old_wp.get("h", p["height"]))
+        else:
+            if not src_path.exists():
+                raise FileNotFoundError(f"Original photo missing: {src_path}")
+            pw, ph, psize = build_preview(src_path, prev_path, max_px=args.preview_max_px, quality=args.preview_quality)
         photo_items.append(
             {
                 "id": new_id,
@@ -299,12 +347,26 @@ def run_publish(args: argparse.Namespace) -> int:
     if secret == DEFAULT_SIGNING_SECRET:
         print("WARNING: Using default LINK_SIGNING_SECRET; set LINK_SIGNING_SECRET before production deploy.", file=sys.stderr)
 
-    service = get_drive_service(Path(args.client_secret), Path(args.token_file))
+    from googleapiclient.discovery import build
+
+    creds = get_drive_creds(Path(args.client_secret), Path(args.token_file))
+    service = build("drive", "v3", credentials=creds, cache_discovery=False)
+    tls = threading.local()
+    state_lock = threading.Lock()
+
+    def thread_service():
+        if not hasattr(tls, "svc"):
+            tls.svc = build("drive", "v3", credentials=creds, cache_discovery=False)
+        return tls.svc
+
     state_path = work_dir / "upload_state.json"
     state = json.loads(state_path.read_text(encoding="utf-8")) if state_path.exists() else {}
 
     def save_state():
-        state_path.write_text(json.dumps(state, indent=2), encoding="utf-8")
+        with state_lock:
+            tmp_state = state_path.with_suffix(".tmp")
+            tmp_state.write_text(json.dumps(state, indent=2), encoding="utf-8")
+            tmp_state.replace(state_path)
 
     root_id = state.get("root_folder_id") or drive_find_folder(service, "Wedding Photo Sorter")
     if not root_id:
@@ -326,20 +388,48 @@ def run_publish(args: argparse.Namespace) -> int:
 
     uploaded = state.setdefault("uploaded", {})
     total = len(photo_items)
-    for idx, item in enumerate(photo_items, start=1):
-        key = str(item["id"])
-        rec = uploaded.setdefault(key, {})
-        if "o" not in rec:
-            rec["o"] = drive_upload_file(service, item["src_path"], f"{item['id']:05d}_{item['filename']}", state["orig_folder_id"])
-            save_state()
-        if "p" not in rec:
-            rec["p"] = drive_upload_file(service, item["prev_path"], item["prev_path"].name, state["prev_folder_id"])
-            save_state()
-        if idx % 25 == 0 or idx == total:
-            print(f"UPLOADED {idx}/{total} photos", flush=True)
+    done_count = sum(
+        1 for item in photo_items
+        if "o" in uploaded.get(str(item["id"]), {}) and "p" in uploaded.get(str(item["id"]), {})
+    )
 
-    if "index_drive_id" not in state:
-        state["index_drive_id"] = drive_upload_file(service, index_path, "index.bin", state["fn_folder_id"])
+    def upload_one(item: dict) -> bool:
+        key = str(item["id"])
+        with state_lock:
+            rec = uploaded.setdefault(key, {})
+            need_o = "o" not in rec
+            need_p = "p" not in rec
+        if not need_o and not need_p:
+            return False
+        svc = thread_service()
+        oid = drive_upload_file(svc, item["src_path"], f"{item['id']:05d}_{item['filename']}", state["orig_folder_id"]) if need_o else None
+        pid = drive_upload_file(svc, item["prev_path"], item["prev_path"].name, state["prev_folder_id"]) if need_p else None
+        with state_lock:
+            rec = uploaded.setdefault(key, {})
+            if oid:
+                rec["o"] = oid
+            if pid:
+                rec["p"] = pid
+        save_state()
+        return True
+
+    if done_count < total:
+        with ThreadPoolExecutor(max_workers=max(1, args.workers)) as pool:
+            futures = [pool.submit(upload_one, item) for item in photo_items]
+            for fut in as_completed(futures):
+                if fut.result():
+                    done_count += 1
+                    if done_count % 25 == 0 or done_count == total:
+                        print(f"UPLOADED {done_count}/{total} photos", flush=True)
+
+    if "index_drive_id" not in state or args.append:
+        state["index_drive_id"] = drive_upload_file(
+            service,
+            index_path,
+            "index.bin",
+            state["fn_folder_id"],
+            existing_id=state.get("index_drive_id"),
+        )
         save_state()
 
     web_manifest = {
@@ -397,11 +487,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--work-dir", help="Working directory for previews and upload resume state.")
     p.add_argument("--model-dir", default=str(PROJECT_ROOT / "models" / "buffalo_sc"))
     p.add_argument("--recursive", action="store_true")
-    p.add_argument("--exclude-dirs", nargs="*", default=["*_reel", "_rea_ref", "_source_catalog", "_tg_inbox"])
+    p.add_argument("--exclude-dirs", nargs="*", default=["*reel*", "_rea_ref", "_source_catalog", "_tg_inbox"])
     p.add_argument("--det-thresh", type=float, default=0.5)
     p.add_argument("--rescan", action="store_true")
+    p.add_argument("--append", action="store_true", help="Append new deduplicated photos into an existing --work-dir and Drive link.")
     p.add_argument("--preview-max-px", type=int, default=1400)
     p.add_argument("--preview-quality", type=int, default=80)
+    p.add_argument("--workers", type=int, default=6, help="Concurrent Google Drive upload workers.")
     p.add_argument("--site-url", default="http://127.0.0.1:3000")
     p.add_argument("--client-secret", default=str(PROJECT_ROOT / "config" / "client_secret.json"))
     p.add_argument("--token-file", default=str(PROJECT_ROOT / "config" / "oauth_token.json"))
