@@ -291,7 +291,7 @@ function renderChunk(start, count) {
     img.loading = 'lazy';
     img.decoding = 'async';
     img.alt = photo.n || `Photo ${photo.id}`;
-    img.dataset.src = fileUrl(photo.p ?? photo.o, 'preview');
+    img.src = fileUrl(photo.p ?? photo.o, 'preview');
     img.addEventListener('click', () => {
       const idx = currentMatches.findIndex((x) => x.photoId === photo.id);
       if (idx >= 0) openLightbox(idx);
@@ -319,20 +319,6 @@ function renderChunk(start, count) {
     frag.appendChild(card);
   }
   galleryGrid.appendChild(frag);
-
-  const imgIo = new IntersectionObserver((entries) => {
-    entries.forEach((entry) => {
-      if (entry.isIntersecting) {
-        const img = entry.target;
-        if (img.dataset.src) {
-          img.src = img.dataset.src;
-          img.removeAttribute('data-src');
-        }
-        imgIo.unobserve(img);
-      }
-    });
-  }, { rootMargin: '150px' });
-  frag.querySelectorAll('img').forEach((img) => imgIo.observe(img));
 }
 
 function stopCamera() {
