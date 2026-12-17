@@ -213,6 +213,19 @@ function renderMatches() {
 
 function renderMatchCards(matches, container) {
   container.innerHTML = '';
+  const observer = new IntersectionObserver((entries) => {
+    entries.forEach((entry) => {
+      if (entry.isIntersecting) {
+        const img = entry.target;
+        if (img.dataset.src) {
+          img.src = img.dataset.src;
+          img.removeAttribute('data-src');
+        }
+        observer.unobserve(img);
+      }
+    });
+  }, { rootMargin: '300px' });
+
   for (let i = 0; i < matches.length; i++) {
     const m = matches[i];
     const photo = photoById.get(m.photoId);
@@ -223,10 +236,10 @@ function renderMatchCards(matches, container) {
 
     const img = document.createElement('img');
     img.loading = 'lazy';
+    img.decoding = 'async';
     img.alt = photo.n || `Photo ${photo.id}`;
-    img.src = fileUrl(photo.p ?? photo.o, 'preview');
+    img.dataset.src = fileUrl(photo.p ?? photo.o, 'preview');
     img.addEventListener('click', () => {
-      // Find index in currentMatches for lightbox nav
       const idx = currentMatches.findIndex((x) => x.photoId === m.photoId);
       if (idx >= 0) openLightbox(idx);
     });
@@ -251,6 +264,7 @@ function renderMatchCards(matches, container) {
 
     card.append(img, toggle, badge);
     container.appendChild(card);
+    observer.observe(img);
   }
 }
 
