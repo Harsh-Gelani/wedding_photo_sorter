@@ -154,7 +154,8 @@ function updateStickyBar() {
   stickyBar.classList.toggle('hidden', selectedIds.size === 0);
 }
 
-let galleryMode = 'matched'; // 'all' | 'all-date' | 'matched' | 'matched-date'
+let galleryMode = 'matched'; // 'all' | 'matched'
+let selectedDate = ''; // '' = all dates
 
 function renderGalleryTabs() {
   let tabs = document.getElementById('galleryTabs');
@@ -164,9 +165,13 @@ function renderGalleryTabs() {
     tabs.className = 'toolbar-group';
     tabs.innerHTML = `
       <button type="button" class="btn" data-mode="all">All Photos</button>
-      <button type="button" class="btn" data-mode="all-date">By Date</button>
       <button type="button" class="btn btn-primary" data-mode="matched">Face Matched</button>
-      <button type="button" class="btn" data-mode="matched-date">Face Matched by Date</button>
+      <label style="display:inline-flex;align-items:center;gap:6px;margin-left:12px;">
+        <strong style="font-size:13px;color:var(--muted);">Date:</strong>
+        <select id="dateFilter" style="padding:6px 8px;font-size:13px;border-radius:8px;border:1px solid var(--border);background:var(--surface-alt);">
+          <option value="">All dates</option>
+        </select>
+      </label>
     `;
     const toolbar = document.querySelector('.toolbar');
     if (toolbar && toolbar.parentNode) {
@@ -176,11 +181,33 @@ function renderGalleryTabs() {
       const btn = e.target.closest('button[data-mode]');
       if (!btn) return;
       galleryMode = btn.dataset.mode;
+      selectedDate = '';
+      const sel = tabs.querySelector('#dateFilter');
+      if (sel) sel.value = '';
       [...tabs.children].forEach((b) => {
-        b.classList.toggle('btn-primary', b === btn);
+        if (b.tagName === 'BUTTON') b.classList.toggle('btn-primary', b === btn);
       });
       renderMatches();
     });
+    tabs.querySelector('#dateFilter').addEventListener('change', (e) => {
+      selectedDate = e.target.value;
+      renderMatches();
+    });
+  }
+  // Refresh date options from manifest
+  const sel = tabs.querySelector('#dateFilter');
+  if (sel) {
+    const current = sel.value;
+    const dates = new Set();
+    for (const p of manifest.photos || []) { if (p.d) dates.add(p.d); }
+    const existing = [...sel.options].map(o => o.value);
+    const toAdd = [...dates].filter(d => !existing.includes(d));
+    for (const d of toAdd) {
+      const o = document.createElement('option');
+      o.value = d; o.textContent = d;
+      sel.appendChild(o);
+    }
+    if (!dates.has(current)) sel.value = '';
   }
 }
 
@@ -202,43 +229,31 @@ function renderMatches() {
   renderGalleryTabs();
 
   let photosToShow = [];
-  if (galleryMode === 'all' || galleryMode === 'all-date') {
-    photosToShow = [...(manifest.photos || [])].sort((a, b) => {
-      const da = (a.d || '').localeCompare(b.d || '');
-      if (da !== 0) return da;
-      return a.id - b.id;
-    });
+  if (galleryMode === 'all') {
+    photosToShow = [...(manifest.photos || [])];
   } else {
     photosToShow = matches.map((m) => photoById.get(m.photoId)).filter(Boolean);
   }
 
-  if (galleryMode === 'all' || galleryMode === 'matched') {
-    const title = document.createElement('h3');
-    title.textContent = galleryMode === 'all'
-      ? `All Photos (${photosToShow.length})`
-      : `Face Matched (${photosToShow.length})`;
-    galleryGrid.parentNode.insertBefore(title, galleryGrid);
-    renderMatchCards(photosToShow, galleryGrid);
-  } else {
-    const byDate = new Map();
-    for (const p of photosToShow) {
-      const d = p.d || 'Unknown date';
-      if (!byDate.has(d)) byDate.set(d, []);
-      byDate.get(d).push(p);
-    }
-    for (const [date, datePhotos] of byDate.entries()) {
-      const section = document.createElement('div');
-      section.className = 'date-section';
-      const title = document.createElement('h3');
-      title.textContent = `${date} — ${datePhotos.length} photo${datePhotos.length === 1 ? '' : 's'}`;
-      section.appendChild(title);
-      const grid = document.createElement('div');
-      grid.className = 'gallery-grid';
-      section.appendChild(grid);
-      galleryGrid.parentNode.insertBefore(section, galleryGrid);
-      renderMatchCards(datePhotos, grid);
-    }
+  // Filter by selected date
+  if (selectedDate) {
+    photosToShow = photosToShow.filter((p) => p.d === selectedDate);
   }
+
+  // Sort by date, then id
+  photosToShow.sort((a, b) => {
+    const da = (a.d || '').localeCompare(b.d || '');
+    if (da !== 0) return da;
+    return a.id - b.id;
+  });
+
+  const title = document.createElement('h3');
+  const dateLabel = selectedDate ? ` · ${selectedDate}` : '';
+  title.textContent = galleryMode === 'all'
+    ? `All Photos (${photosToShow.length})${dateLabel}`
+    : `Face Matched (${photosToShow.length})${dateLabel}`;
+  galleryGrid.parentNode.insertBefore(title, galleryGrid);
+  renderMatchCards(photosToShow, galleryGrid);
 
   updateStickyBar();
 }
