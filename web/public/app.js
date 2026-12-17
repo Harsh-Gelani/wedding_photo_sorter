@@ -267,6 +267,7 @@ function renderMatches() {
         if (start < end) {
           window.__galleryChunk = end;
           renderChunk(start, end - start);
+          galleryGrid.appendChild(sentinel);
         }
         if (end >= window.__galleryPhotos.length) io.unobserve(sentinel);
       }
