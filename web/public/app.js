@@ -45,6 +45,8 @@ let currentMatches = [];
 let selectedIds = new Set();
 let camStream = null;
 let lbIndex = 0;
+let galleryMode = 'matched';
+let selectedDate = '';
 
 function setStatus(msg, isError = false) {
   statusBox.textContent = msg;
@@ -99,7 +101,8 @@ async function extractSelfieEmbedding(sourceEl, srcW, srcH) {
   const srcCanvas = document.createElement('canvas');
   srcCanvas.width = srcW;
   srcCanvas.height = srcH;
-  srcCanvas.getContext('2d').drawImage(sourceEl, 0, 0, srcW, srcH);
+  const ctx = srcCanvas.getContext('2d');
+  ctx.drawImage(sourceEl, 0, 0, srcW, srcH);
 
   const inSize = 640;
   const detScale = Math.min(inSize / srcW, inSize / srcH);
@@ -124,7 +127,6 @@ async function extractSelfieEmbedding(sourceEl, srcW, srcH) {
     throw new Error('No clear face detected in selfie. Try facing good light and retake.');
   }
 
-  // Pick largest detected face in selfie
   faces.sort((a, b) => {
     const areaA = (a.bbox[2] - a.bbox[0]) * (a.bbox[3] - a.bbox[1]);
     const areaB = (b.bbox[2] - b.bbox[0]) * (b.bbox[3] - b.bbox[1]);
@@ -153,9 +155,6 @@ function updateStickyBar() {
   selectedCount.textContent = `${selectedIds.size} selected`;
   stickyBar.classList.toggle('hidden', selectedIds.size === 0);
 }
-
-let galleryMode = 'matched'; // 'all' | 'matched'
-let selectedDate = ''; // '' = all dates
 
 function renderGalleryTabs() {
   let tabs = document.getElementById('galleryTabs');
@@ -194,7 +193,6 @@ function renderGalleryTabs() {
       renderMatches();
     });
   }
-  // Refresh date options from manifest
   const sel = tabs.querySelector('#dateFilter');
   if (sel) {
     const current = sel.value;
@@ -235,12 +233,10 @@ function renderMatches() {
     photosToShow = matches.map((m) => photoById.get(m.photoId)).filter(Boolean);
   }
 
-  // Filter by selected date
   if (selectedDate) {
     photosToShow = photosToShow.filter((p) => p.d === selectedDate);
   }
 
-  // Sort by date, then id
   photosToShow.sort((a, b) => {
     const da = (a.d || '').localeCompare(b.d || '');
     if (da !== 0) return da;
@@ -253,32 +249,43 @@ function renderMatches() {
     ? `All Photos (${photosToShow.length})${dateLabel}`
     : `Face Matched (${photosToShow.length})${dateLabel}`;
   galleryGrid.parentNode.insertBefore(title, galleryGrid);
-  renderMatchCards(photosToShow, galleryGrid);
+
+  window.__galleryChunk = 24;
+  window.__galleryPhotos = photosToShow;
+  renderChunk(0, window.__galleryChunk);
+
+  const sentinel = document.createElement('div');
+  sentinel.id = 'gallerySentinel';
+  sentinel.style.height = '1px';
+  galleryGrid.appendChild(sentinel);
+
+  const io = new IntersectionObserver((entries) => {
+    entries.forEach((entry) => {
+      if (entry.isIntersecting) {
+        const start = window.__galleryChunk;
+        const end = Math.min(start + 24, window.__galleryPhotos.length);
+        if (start < end) {
+          window.__galleryChunk = end;
+          renderChunk(start, end - start);
+        }
+        if (end >= window.__galleryPhotos.length) io.unobserve(sentinel);
+      }
+    });
+  }, { rootMargin: '200px' });
+  io.observe(sentinel);
 
   updateStickyBar();
 }
 
-function renderMatchCards(matches, container) {
-  container.innerHTML = '';
-  const observer = new IntersectionObserver((entries) => {
-    entries.forEach((entry) => {
-      if (entry.isIntersecting) {
-        const img = entry.target;
-        if (img.dataset.src) {
-          img.src = img.dataset.src;
-          img.removeAttribute('data-src');
-        }
-        observer.unobserve(img);
-      }
-    });
-  }, { rootMargin: '300px' });
-
-  for (let i = 0; i < matches.length; i++) {
-    const photo = matches[i];
+function renderChunk(start, count) {
+  const end = Math.min(start + count, window.__galleryPhotos.length);
+  const frag = document.createDocumentFragment();
+  for (let i = start; i < end; i++) {
+    const photo = window.__galleryPhotos[i];
     if (!photo) continue;
-
     const card = document.createElement('div');
     card.className = 'photo-card' + (selectedIds.has(photo.id) ? ' selected' : '');
+    card.style.contain = 'content';
 
     const img = document.createElement('img');
     img.loading = 'lazy';
@@ -309,9 +316,23 @@ function renderMatchCards(matches, container) {
     badge.textContent = `${Math.round((photo.score || 1) * 100)}%`;
 
     card.append(img, toggle, badge);
-    container.appendChild(card);
-    observer.observe(img);
+    frag.appendChild(card);
   }
+  galleryGrid.appendChild(frag);
+
+  const imgIo = new IntersectionObserver((entries) => {
+    entries.forEach((entry) => {
+      if (entry.isIntersecting) {
+        const img = entry.target;
+        if (img.dataset.src) {
+          img.src = img.dataset.src;
+          img.removeAttribute('data-src');
+        }
+        imgIo.unobserve(img);
+      }
+    });
+  }, { rootMargin: '150px' });
+  frag.querySelectorAll('img').forEach((img) => imgIo.observe(img));
 }
 
 function stopCamera() {
@@ -368,7 +389,6 @@ async function downloadSelected(mode) {
     return sum + (p?.os || 5_000_000);
   }, 0);
 
-  // Guard mobile browser RAM: skip in-memory ZIP above 180 MB and download sequentially
   if (estimatedBytes > 180 * 1024 * 1024) {
     dlSmallerBtn.disabled = true;
     dlOriginalBtn.disabled = true;
@@ -396,7 +416,7 @@ async function downloadSelected(mode) {
     for (let i = 0; i < ids.length; i++) {
       const photo = photoById.get(ids[i]);
       dlProgress.textContent = `Fetching ${i + 1} / ${ids.length}...`;
-      const res = await fetch(fileUrl(mode === 'original' ? photo.o : photo.p, mode, true));
+      const res = await fetch(fileUrl(mode === 'original' ? photo.o : (photo.p ?? photo.o), mode, true));
       if (!res.ok) throw new Error(`Download failed for ${photo.n}`);
       const buf = new Uint8Array(await res.arrayBuffer());
       totalBytes += buf.byteLength;
