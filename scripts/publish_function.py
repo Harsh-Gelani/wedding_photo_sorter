@@ -439,28 +439,53 @@ def run_publish(args: argparse.Namespace) -> int:
         with state_lock:
             rec = uploaded.setdefault(key, {})
             need_o = "o" not in rec
-        if not need_o:
+            need_p = "p" not in rec
+        if not need_o and not need_p:
             return False
+
+        prev_path = previews_dir / f"{item_id:05d}_{Path(filename).stem}.jpg"
+        if need_p:
+            pw, ph, psize = build_preview(src_path, prev_path, max_px=args.preview_max_px, quality=args.preview_quality)
+        else:
+            pw, ph, psize = 0, 0, 0
 
         if use_rclone:
             if not args.rclone_remote:
                 raise RuntimeError("--rclone-remote required when --upload-backend is rclone or both")
-            remote_dest = f"{args.rclone_remote}/originals"
-            if not rclone_upload_file(src_path, remote_dest):
-                raise RuntimeError(f"rclone failed for {src_path}")
-            oid = drive_find_file_by_name(service, f"{item_id:05d}_{filename}", state["orig_folder_id"])
-            if not oid:
-                raise RuntimeError(f"Uploaded {src_path.name} via rclone but could not find Drive file ID in {state['orig_folder_id']}")
+            if need_o:
+                remote_dest = f"{args.rclone_remote}/originals"
+                if not rclone_upload_file(src_path, remote_dest):
+                    raise RuntimeError(f"rclone failed for {src_path}")
+                oid = drive_find_file_by_name(service, f"{item_id:05d}_{filename}", state["orig_folder_id"])
+                if not oid:
+                    raise RuntimeError(f"Uploaded {src_path.name} via rclone but could not find Drive file ID in {state['orig_folder_id']}")
+            else:
+                oid = None
+            if need_p:
+                remote_dest = f"{args.rclone_remote}/previews"
+                if not rclone_upload_file(prev_path, remote_dest):
+                    raise RuntimeError(f"rclone failed for {prev_path}")
+                pid = drive_find_file_by_name(service, prev_path.name, state["prev_folder_id"])
+                if not pid:
+                    raise RuntimeError(f"Uploaded {prev_path.name} via rclone but could not find Drive file ID in {state['prev_folder_id']}")
         else:
             svc = thread_service()
             oid = drive_upload_file(
                 svc, src_path, f"{item_id:05d}_{filename}", state["orig_folder_id"], on_auth_error=refresh_creds_locked
-            )
+            ) if need_o else None
+            pid = drive_upload_file(
+                svc, prev_path, prev_path.name, state["prev_folder_id"], on_auth_error=refresh_creds_locked
+            ) if need_p else None
 
         with state_lock:
             rec = uploaded.setdefault(key, {})
             if oid:
                 rec["o"] = oid
+            if pid:
+                rec["p"] = pid
+                rec["ps"] = psize
+                rec["pw"] = pw
+                rec["ph"] = ph
         save_state()
         return True
 
@@ -504,7 +529,7 @@ def run_publish(args: argparse.Namespace) -> int:
         total = len(jobs)
         done_count = sum(
             1 for pid, _, _ in jobs
-            if "o" in uploaded.get(str(pid), {})
+            if "o" in uploaded.get(str(pid), {}) and "p" in uploaded.get(str(pid), {})
         )
         if done_count < total:
             with ThreadPoolExecutor(max_workers=max(1, args.workers)) as pool:
@@ -531,6 +556,9 @@ def run_publish(args: argparse.Namespace) -> int:
                 "h": int(p["height"]),
                 "os": int(p["size_bytes"]),
                 "date": date,
+                "ps": int(rec_state.get("ps") or 0),
+                "pw": int(rec_state.get("pw") or p["width"]),
+                "ph": int(rec_state.get("ph") or p["height"]),
             }
         )
 
@@ -560,6 +588,8 @@ def run_publish(args: argparse.Namespace) -> int:
                 "o": uploaded[str(item["id"])]["o"],
                 "os": item["os"],
                 "d": item["date"],
+                "p": uploaded[str(item["id"])]["p"],
+                "ps": item["ps"],
             }
             for item in photo_items
         ],
