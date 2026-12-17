@@ -169,6 +169,50 @@ function renderMatches() {
   emptyMatches.classList.toggle('hidden', matches.length > 0);
   galleryGrid.innerHTML = '';
 
+  // Group matches by date
+  const byDate = new Map();
+  const allMatched = [];
+  for (const m of matches) {
+    const photo = photoById.get(m.photoId);
+    if (!photo) continue;
+    allMatched.push(m);
+    const d = photo.d || 'Unknown date';
+    if (!byDate.has(d)) byDate.set(d, []);
+    byDate.get(d).push(m);
+  }
+
+  // All matches section
+  const allSection = document.createElement('div');
+  allSection.className = 'date-section';
+  const allTitle = document.createElement('h3');
+  allTitle.textContent = `All matched photos (${allMatched.length})`;
+  allSection.appendChild(allTitle);
+  const allGrid = document.createElement('div');
+  allGrid.className = 'gallery-grid';
+  allSection.appendChild(allGrid);
+  galleryGrid.parentNode.insertBefore(allSection, galleryGrid);
+
+  renderMatchCards(allMatched, allGrid);
+
+  // Date-wise sections
+  for (const [date, dateMatches] of byDate.entries()) {
+    const section = document.createElement('div');
+    section.className = 'date-section';
+    const title = document.createElement('h3');
+    title.textContent = `${date} — ${dateMatches.length} photo${dateMatches.length === 1 ? '' : 's'} matched`;
+    section.appendChild(title);
+    const grid = document.createElement('div');
+    grid.className = 'gallery-grid';
+    section.appendChild(grid);
+    galleryGrid.parentNode.insertBefore(section, galleryGrid);
+    renderMatchCards(dateMatches, grid);
+  }
+
+  updateStickyBar();
+}
+
+function renderMatchCards(matches, container) {
+  container.innerHTML = '';
   for (let i = 0; i < matches.length; i++) {
     const m = matches[i];
     const photo = photoById.get(m.photoId);
@@ -180,8 +224,12 @@ function renderMatches() {
     const img = document.createElement('img');
     img.loading = 'lazy';
     img.alt = photo.n || `Photo ${photo.id}`;
-    img.src = fileUrl(photo.p, 'preview');
-    img.addEventListener('click', () => openLightbox(i));
+    img.src = fileUrl(photo.p ?? photo.o, 'preview');
+    img.addEventListener('click', () => {
+      // Find index in currentMatches for lightbox nav
+      const idx = currentMatches.findIndex((x) => x.photoId === m.photoId);
+      if (idx >= 0) openLightbox(idx);
+    });
 
     const toggle = document.createElement('button');
     toggle.type = 'button';
@@ -202,9 +250,8 @@ function renderMatches() {
     badge.textContent = `${Math.round(m.score * 100)}%`;
 
     card.append(img, toggle, badge);
-    galleryGrid.appendChild(card);
+    container.appendChild(card);
   }
-  updateStickyBar();
 }
 
 function stopCamera() {
@@ -234,7 +281,7 @@ function openLightbox(idx) {
   lbIndex = idx;
   const m = currentMatches[lbIndex];
   const photo = photoById.get(m.photoId);
-  lightboxImg.src = fileUrl(photo.p, 'preview');
+  lightboxImg.src = fileUrl(photo.p ?? photo.o, 'preview');
   el('lbSelect').textContent = selectedIds.has(photo.id) ? 'Selected ✓' : 'Select';
   lightbox.classList.remove('hidden');
 }

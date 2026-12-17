@@ -141,3 +141,26 @@ def test_scan_photos_append_dedupes_moved_and_existing(tmp_path: Path):
     ids, emb = scan_faces.read_index_bin(scan_dir / "index.bin")
     assert len(ids) == m2["total_faces"] == len(emb)
     assert set(ids.tolist()).issubset({0, 1, 2})
+
+
+def test_append_ignores_truncated_checkpoint_line(tmp_path: Path):
+    import shutil
+
+    src_man = json.loads((ROOT / "scans" / "10=12=2026" / "manifest.json").read_text(encoding="utf-8"))
+    real_photos = [Path(p["full_path"]) for p in src_man["photos"] if Path(p["full_path"]).exists()]
+    batch1 = tmp_path / "b1"
+    batch2 = tmp_path / "b2"
+    batch1.mkdir()
+    batch2.mkdir()
+    shutil.copy2(real_photos[0], batch1 / "first.JPG")
+    shutil.copy2(real_photos[1], batch2 / "second.JPG")
+
+    scan_dir = tmp_path / "scan"
+    model_dir = ROOT / "web" / "public" / "models"
+    scan_faces.scan_folder(batch1, [batch1], model_dir, scan_dir, dedupe=True)
+    # Simulate crash mid-line on append_checkpoint.jsonl
+    (scan_dir / "append_checkpoint.jsonl").write_text('{"partial_corrupt": ', encoding="utf-8")
+
+    m, added = scan_faces.scan_photos_append(batch2, [batch2], model_dir, scan_dir)
+    assert added == 1
+    assert m["total_photos"] == 2

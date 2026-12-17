@@ -365,15 +365,12 @@ def scan_folder(
     return manifest
 
 
-def scan_photos_append(
-    source_root: Path,
+def find_append_candidates(
     include_dirs: list[Path],
-    model_dir: Path,
     out_dir: Path,
-    det_thresh: float = 0.5,
     recursive: bool = False,
     exclude_patterns: list[str] | None = None,
-) -> tuple[dict, int]:
+) -> tuple[dict, list[dict], np.ndarray, list[Path]]:
     manifest_path = out_dir / "manifest.json"
     face_map_path = out_dir / "face_map.json"
     f32_path = out_dir / "embeddings.f32.bin"
@@ -402,6 +399,28 @@ def scan_photos_append(
         skip_name_sizes=skip_name_sizes,
         skip_existing_by_size=skip_existing_by_size,
     )
+    return manifest, face_map, emb_existing, new_photos
+
+
+def scan_photos_append(
+    source_root: Path,
+    include_dirs: list[Path],
+    model_dir: Path,
+    out_dir: Path,
+    det_thresh: float = 0.5,
+    recursive: bool = False,
+    exclude_patterns: list[str] | None = None,
+    precomputed: tuple[dict, list[dict], np.ndarray, list[Path]] | None = None,
+) -> tuple[dict, int]:
+    manifest, face_map, emb_existing, new_photos = (
+        precomputed
+        if precomputed is not None
+        else find_append_candidates(include_dirs, out_dir, recursive=recursive, exclude_patterns=exclude_patterns)
+    )
+    manifest_path = out_dir / "manifest.json"
+    face_map_path = out_dir / "face_map.json"
+    f32_path = out_dir / "embeddings.f32.bin"
+    photo_records: list[dict] = manifest["photos"]
     if not new_photos:
         return manifest, 0
 
@@ -411,8 +430,11 @@ def scan_photos_append(
         for line in ckpt_path.read_text(encoding="utf-8").splitlines():
             if not line.strip():
                 continue
-            rec = json.loads(line)
-            done_by_path[rec["full_path"]] = rec
+            try:
+                rec = json.loads(line)
+                done_by_path[rec["full_path"]] = rec
+            except json.JSONDecodeError:
+                continue
 
     det = None
     rec_model = None

@@ -55,8 +55,16 @@ def build_preview(src: Path, dst: Path, max_px: int = 1400, quality: int = 80) -
             im = im.resize((max(1, round(w * scale)), max(1, round(h * scale))), Image.Resampling.LANCZOS)
         pw, ph = im.size
         if not dst.exists():
-            im.save(dst, format="JPEG", quality=quality, optimize=True, progressive=True)
+            tmp_dst = dst.with_name(f".{dst.name}.tmp")
+            im.save(tmp_dst, format="JPEG", quality=quality, optimize=True, progressive=True)
+            tmp_dst.replace(dst)
     return pw, ph, dst.stat().st_size
+
+
+def orig_dimensions(src: Path) -> tuple[int, int]:
+    with Image.open(src) as im:
+        im = ImageOps.exif_transpose(im)
+        return im.size
 
 
 def load_filtered_scan(scan_dir: Path, filter_prefix: str | None = None) -> tuple[list[dict], list[int], np.ndarray]:
@@ -96,13 +104,17 @@ def load_filtered_scan(scan_dir: Path, filter_prefix: str | None = None) -> tupl
     return selected_photos, new_photo_ids, emb_filtered
 
 
-def retry_call(fn, retries: int = 5):
+def retry_call(fn, retries: int = 5, on_auth_error=None):
     delay = 1.5
     for attempt in range(retries):
         try:
             return fn()
         except Exception as exc:
             status = getattr(getattr(exc, "resp", None), "status", None)
+            if status == 401 and on_auth_error is not None and attempt < retries - 1:
+                on_auth_error()
+                time.sleep(0.5)
+                continue
             if attempt == retries - 1 or (status is not None and status not in (429, 500, 502, 503, 504)):
                 raise
             time.sleep(delay)
@@ -158,7 +170,7 @@ def drive_find_folder(service, name: str, parent_id: str | None = None) -> str |
     return files[0]["id"] if files else None
 
 
-def drive_upload_file(service, local_path: Path, drive_name: str, parent_id: str, existing_id: str | None = None) -> str:
+def drive_upload_file(service, local_path: Path, drive_name: str, parent_id: str, existing_id: str | None = None, on_auth_error=None) -> str:
     from googleapiclient.http import MediaFileUpload
 
     mime, _ = mimetypes.guess_type(local_path.name)
@@ -170,10 +182,10 @@ def drive_upload_file(service, local_path: Path, drive_name: str, parent_id: str
     else:
         media = MediaFileUpload(str(local_path), mimetype=mime, resumable=True, chunksize=32 * 1024 * 1024)
     if existing_id:
-        res = retry_call(lambda: service.files().update(fileId=existing_id, media_body=media, fields="id").execute())
+        res = retry_call(lambda: service.files().update(fileId=existing_id, media_body=media, fields="id").execute(), on_auth_error=on_auth_error)
         return res["id"]
     body = {"name": drive_name, "parents": [parent_id]}
-    res = retry_call(lambda: service.files().create(body=body, media_body=media, fields="id").execute())
+    res = retry_call(lambda: service.files().create(body=body, media_body=media, fields="id").execute(), on_auth_error=on_auth_error)
     return res["id"]
 
 
@@ -184,6 +196,30 @@ def drive_share_reader(service, folder_id: str, email: str) -> None:
             fileId=folder_id, body=perm, sendNotificationEmail=False, fields="id"
         ).execute()
     )
+
+
+def rclone_available() -> bool:
+    import shutil as _sh
+    return _sh.which("rclone") is not None
+
+
+def rclone_upload_file(local_path: Path, remote_dest: str) -> bool:
+    import subprocess
+    if not rclone_available():
+        raise RuntimeError("rclone not installed. Install from https://rclone.org")
+    res = subprocess.run(
+        ["rclone", "copy", str(local_path), remote_dest, "--progress"],
+        capture_output=True, text=True,
+    )
+    return res.returncode == 0
+
+
+def drive_find_file_by_name(service, name: str, parent_id: str) -> str | None:
+    safe_name = name.replace("'", "\\'")
+    q = f"name='{safe_name}' and '{parent_id}' in parents and trashed=false"
+    res = retry_call(lambda: service.files().list(q=q, fields="files(id)", pageSize=1).execute())
+    files = res.get("files", [])
+    return files[0]["id"] if files else None
 
 
 def load_signing_secret(cli_secret: str | None) -> str:
@@ -218,14 +254,22 @@ def run_publish(args: argparse.Namespace) -> int:
         model_dir = PROJECT_ROOT / "web" / "public" / "models"
 
     state_path = work_dir / "upload_state.json"
-    existing_state = json.loads(state_path.read_text(encoding="utf-8")) if state_path.exists() else {}
-    existing_uploaded = existing_state.get("uploaded", {})
+    precomputed_append = None
 
     if args.append:
         if not args.photos_dir:
             raise ValueError("--photos-dir is required with --append")
         if not (scan_dir / "manifest.json").exists() or not state_path.exists():
             raise FileNotFoundError(f"--append requires existing scan/manifest.json and upload_state.json in {work_dir}")
+        photos_dir = Path(args.photos_dir)
+        precomputed_append = scan_faces.find_append_candidates(
+            include_dirs=[photos_dir],
+            out_dir=scan_dir,
+            recursive=args.recursive,
+            exclude_patterns=args.exclude_dirs,
+        )
+
+    if args.append and args.local_bundle:
         photos_dir = Path(args.photos_dir)
         _, added_count = scan_faces.scan_photos_append(
             source_root=photos_dir,
@@ -235,9 +279,10 @@ def run_publish(args: argparse.Namespace) -> int:
             det_thresh=args.det_thresh,
             recursive=args.recursive,
             exclude_patterns=args.exclude_dirs,
+            precomputed=precomputed_append,
         )
         print(f"APPEND_SCAN_DONE added_photos={added_count}", flush=True)
-    elif args.photos_dir and (args.rescan or not (scan_dir / "manifest.json").exists()):
+    elif not args.append and args.photos_dir and (args.rescan or not (scan_dir / "manifest.json").exists()):
         photos_dir = Path(args.photos_dir)
         scan_faces.scan_folder(
             source_root=photos_dir,
@@ -253,50 +298,41 @@ def run_publish(args: argparse.Namespace) -> int:
     if not (scan_dir / "manifest.json").exists():
         raise FileNotFoundError(f"Scan manifest missing in {scan_dir}. Pass --photos-dir or a valid --scan-dir.")
 
-    selected_photos, photo_ids, emb_matrix = load_filtered_scan(scan_dir, args.filter_folder)
-    index_path = work_dir / "index.bin"
-    scan_faces.write_index_bin(index_path, photo_ids, emb_matrix)
-
-    prev_meta_by_id: dict[int, dict] = {}
+    previews_dir = work_dir / "previews"
     web_manifest_path = work_dir / "web_manifest.json"
+    prev_meta_by_id: dict[int, dict] = {}
     if web_manifest_path.exists():
         old_wm = json.loads(web_manifest_path.read_text(encoding="utf-8"))
         prev_meta_by_id = {int(wp["id"]): wp for wp in old_wm.get("photos", [])}
 
-    previews_dir = work_dir / "previews"
-    photo_items = []
-    for new_id, p in enumerate(selected_photos):
-        rec_state = existing_uploaded.get(str(new_id), {})
-        already_uploaded = ("o" in rec_state and "p" in rec_state)
-        src_path = Path(p["full_path"])
-        prev_name = f"{new_id:05d}_{Path(p['filename']).stem}.jpg"
-        prev_path = previews_dir / prev_name
-        if already_uploaded and (prev_path.exists() or new_id in prev_meta_by_id):
-            old_wp = prev_meta_by_id.get(new_id, {})
-            psize = prev_path.stat().st_size if prev_path.exists() else int(old_wp.get("ps", 0))
-            pw, ph = int(old_wp.get("w", p["width"])), int(old_wp.get("h", p["height"]))
-        else:
-            if not src_path.exists():
-                raise FileNotFoundError(f"Original photo missing: {src_path}")
-            pw, ph, psize = build_preview(src_path, prev_path, max_px=args.preview_max_px, quality=args.preview_quality)
-        photo_items.append(
-            {
-                "id": new_id,
-                "filename": p["filename"],
-                "src_path": src_path,
-                "prev_path": prev_path,
-                "w": int(p["width"]),
-                "h": int(p["height"]),
-                "os": int(p["size_bytes"]),
-                "pw": pw,
-                "ph": ph,
-                "ps": psize,
-            }
-        )
-
     secret = load_signing_secret(args.signing_secret)
 
     if args.local_bundle:
+        selected_photos, photo_ids, emb_matrix = load_filtered_scan(scan_dir, args.filter_folder)
+        index_path = work_dir / "index.bin"
+        scan_faces.write_index_bin(index_path, photo_ids, emb_matrix)
+        photo_items = []
+        for new_id, p in enumerate(selected_photos):
+            src_path = Path(p["full_path"])
+            if not src_path.exists():
+                raise FileNotFoundError(f"Original photo missing: {src_path}")
+            prev_name = f"{new_id:05d}_{Path(p['filename']).stem}.jpg"
+            prev_path = previews_dir / prev_name
+            pw, ph, psize = build_preview(src_path, prev_path, max_px=args.preview_max_px, quality=args.preview_quality)
+            photo_items.append(
+                {
+                    "id": new_id,
+                    "filename": p["filename"],
+                    "src_path": src_path,
+                    "prev_path": prev_path,
+                    "w": int(p["width"]),
+                    "h": int(p["height"]),
+                    "os": int(p["size_bytes"]),
+                    "pw": pw,
+                    "ph": ph,
+                    "ps": psize,
+                }
+            )
         bundle_dir = Path(args.local_bundle)
         (bundle_dir / "originals").mkdir(parents=True, exist_ok=True)
         (bundle_dir / "previews").mkdir(parents=True, exist_ok=True)
@@ -347,19 +383,27 @@ def run_publish(args: argparse.Namespace) -> int:
     if secret == DEFAULT_SIGNING_SECRET:
         print("WARNING: Using default LINK_SIGNING_SECRET; set LINK_SIGNING_SECRET before production deploy.", file=sys.stderr)
 
+    from google.auth.transport.requests import Request
     from googleapiclient.discovery import build
 
-    creds = get_drive_creds(Path(args.client_secret), Path(args.token_file))
+    token_file_path = Path(args.token_file)
+    creds = get_drive_creds(Path(args.client_secret), token_file_path)
     service = build("drive", "v3", credentials=creds, cache_discovery=False)
     tls = threading.local()
     state_lock = threading.Lock()
+    creds_lock = threading.Lock()
+
+    def refresh_creds_locked():
+        with creds_lock:
+            if not creds.valid or creds.expired:
+                creds.refresh(Request())
+                token_file_path.write_text(creds.to_json(), encoding="utf-8")
 
     def thread_service():
         if not hasattr(tls, "svc"):
             tls.svc = build("drive", "v3", credentials=creds, cache_discovery=False)
         return tls.svc
 
-    state_path = work_dir / "upload_state.json"
     state = json.loads(state_path.read_text(encoding="utf-8")) if state_path.exists() else {}
 
     def save_state():
@@ -387,50 +431,118 @@ def run_publish(args: argparse.Namespace) -> int:
         save_state()
 
     uploaded = state.setdefault("uploaded", {})
-    total = len(photo_items)
-    done_count = sum(
-        1 for item in photo_items
-        if "o" in uploaded.get(str(item["id"]), {}) and "p" in uploaded.get(str(item["id"]), {})
-    )
 
-    def upload_one(item: dict) -> bool:
-        key = str(item["id"])
+    use_rclone = args.upload_backend in ("rclone", "both")
+
+    def upload_item(item_id: int, filename: str, src_path: Path) -> bool:
+        key = str(item_id)
         with state_lock:
             rec = uploaded.setdefault(key, {})
             need_o = "o" not in rec
-            need_p = "p" not in rec
-        if not need_o and not need_p:
+        if not need_o:
             return False
-        svc = thread_service()
-        oid = drive_upload_file(svc, item["src_path"], f"{item['id']:05d}_{item['filename']}", state["orig_folder_id"]) if need_o else None
-        pid = drive_upload_file(svc, item["prev_path"], item["prev_path"].name, state["prev_folder_id"]) if need_p else None
+
+        if use_rclone:
+            if not args.rclone_remote:
+                raise RuntimeError("--rclone-remote required when --upload-backend is rclone or both")
+            remote_dest = f"{args.rclone_remote}/originals"
+            if not rclone_upload_file(src_path, remote_dest):
+                raise RuntimeError(f"rclone failed for {src_path}")
+            oid = drive_find_file_by_name(service, f"{item_id:05d}_{filename}", state["orig_folder_id"])
+            if not oid:
+                raise RuntimeError(f"Uploaded {src_path.name} via rclone but could not find Drive file ID in {state['orig_folder_id']}")
+        else:
+            svc = thread_service()
+            oid = drive_upload_file(
+                svc, src_path, f"{item_id:05d}_{filename}", state["orig_folder_id"], on_auth_error=refresh_creds_locked
+            )
+
         with state_lock:
             rec = uploaded.setdefault(key, {})
             if oid:
                 rec["o"] = oid
-            if pid:
-                rec["p"] = pid
         save_state()
         return True
 
-    if done_count < total:
-        with ThreadPoolExecutor(max_workers=max(1, args.workers)) as pool:
-            futures = [pool.submit(upload_one, item) for item in photo_items]
-            for fut in as_completed(futures):
-                if fut.result():
-                    done_count += 1
-                    if done_count % 25 == 0 or done_count == total:
-                        print(f"UPLOADED {done_count}/{total} photos", flush=True)
+    if args.append:
+        assert precomputed_append is not None
+        existing_photos = precomputed_append[0]["photos"]
+        next_id = (max(p["id"] for p in existing_photos) + 1) if existing_photos else 0
+        new_photos = precomputed_append[3]
+        append_jobs = [(next_id + idx, p.name, p) for idx, p in enumerate(new_photos)]
+        print(f"PARALLEL_START scan_and_upload_new={len(append_jobs)} workers={args.workers}", flush=True)
 
-    if "index_drive_id" not in state or args.append:
-        state["index_drive_id"] = drive_upload_file(
-            service,
-            index_path,
-            "index.bin",
-            state["fn_folder_id"],
-            existing_id=state.get("index_drive_id"),
+        with ThreadPoolExecutor(max_workers=max(1, args.workers)) as pool:
+            futures = [pool.submit(upload_item, pid, fname, spath) for pid, fname, spath in append_jobs]
+            _, added_count = scan_faces.scan_photos_append(
+                source_root=Path(args.photos_dir),
+                include_dirs=[Path(args.photos_dir)],
+                model_dir=model_dir,
+                out_dir=scan_dir,
+                det_thresh=args.det_thresh,
+                recursive=args.recursive,
+                exclude_patterns=args.exclude_dirs,
+                precomputed=precomputed_append,
+            )
+            print(f"APPEND_SCAN_DONE added_photos={added_count}", flush=True)
+
+            done_new = 0
+            for fut in as_completed(futures):
+                fut.result()
+                done_new += 1
+                if done_new % 25 == 0 or done_new == len(append_jobs):
+                    print(f"UPLOADED_NEW {done_new}/{len(append_jobs)} photos", flush=True)
+
+        selected_photos, photo_ids, emb_matrix = load_filtered_scan(scan_dir, args.filter_folder)
+        index_path = work_dir / "index.bin"
+        scan_faces.write_index_bin(index_path, photo_ids, emb_matrix)
+    else:
+        selected_photos, photo_ids, emb_matrix = load_filtered_scan(scan_dir, args.filter_folder)
+        index_path = work_dir / "index.bin"
+        scan_faces.write_index_bin(index_path, photo_ids, emb_matrix)
+        jobs = [(new_id, p["filename"], Path(p["full_path"])) for new_id, p in enumerate(selected_photos)]
+        total = len(jobs)
+        done_count = sum(
+            1 for pid, _, _ in jobs
+            if "o" in uploaded.get(str(pid), {})
         )
-        save_state()
+        if done_count < total:
+            with ThreadPoolExecutor(max_workers=max(1, args.workers)) as pool:
+                futures = [pool.submit(upload_item, pid, fname, spath) for pid, fname, spath in jobs]
+                for fut in as_completed(futures):
+                    if fut.result():
+                        done_count += 1
+                        if done_count % 25 == 0 or done_count == total:
+                            print(f"UPLOADED {done_count}/{total} photos", flush=True)
+
+    photo_items = []
+    for new_id, p in enumerate(selected_photos):
+        rec_state = uploaded[str(new_id)]
+        # Extract date folder from full_path (P:\10=12=26\... -> 10=12=26)
+        date = ""
+        parts = p.get("full_path", "").replace("\\", "/").split("/")
+        if len(parts) >= 2:
+            date = parts[1]
+        photo_items.append(
+            {
+                "id": new_id,
+                "filename": p["filename"],
+                "w": int(p["width"]),
+                "h": int(p["height"]),
+                "os": int(p["size_bytes"]),
+                "date": date,
+            }
+        )
+
+    state["index_drive_id"] = drive_upload_file(
+        service,
+        index_path,
+        "index.bin",
+        state["fn_folder_id"],
+        existing_id=state.get("index_drive_id"),
+        on_auth_error=refresh_creds_locked,
+    )
+    save_state()
 
     web_manifest = {
         "v": 1,
@@ -447,13 +559,11 @@ def run_publish(args: argparse.Namespace) -> int:
                 "h": item["h"],
                 "o": uploaded[str(item["id"])]["o"],
                 "os": item["os"],
-                "p": uploaded[str(item["id"])]["p"],
-                "ps": item["ps"],
+                "d": item["date"],
             }
             for item in photo_items
         ],
     }
-    web_manifest_path = work_dir / "web_manifest.json"
     web_manifest_path.write_text(json.dumps(web_manifest), encoding="utf-8")
 
     manifest_id = drive_upload_file(
@@ -462,6 +572,7 @@ def run_publish(args: argparse.Namespace) -> int:
         "web_manifest.json",
         state["fn_folder_id"],
         existing_id=state.get("manifest_drive_id"),
+        on_auth_error=refresh_creds_locked,
     )
     state["manifest_drive_id"] = manifest_id
     save_state()
@@ -494,6 +605,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--preview-max-px", type=int, default=1400)
     p.add_argument("--preview-quality", type=int, default=80)
     p.add_argument("--workers", type=int, default=6, help="Concurrent Google Drive upload workers.")
+    p.add_argument("--upload-backend", choices=["api", "rclone", "both"], default="api", help="Upload backend: api, rclone, or both (rclone for originals, api for manifest/index)")
+    p.add_argument("--rclone-remote", default="", help="Rclone remote path prefix, e.g. drive:Wedding Photo Sorter")
     p.add_argument("--site-url", default="http://127.0.0.1:3000")
     p.add_argument("--client-secret", default=str(PROJECT_ROOT / "config" / "client_secret.json"))
     p.add_argument("--token-file", default=str(PROJECT_ROOT / "config" / "oauth_token.json"))
