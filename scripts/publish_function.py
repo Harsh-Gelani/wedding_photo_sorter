@@ -47,7 +47,7 @@ def build_preview(src: Path, dst: Path, max_px: int = 1400, quality: int = 80) -
     dst.parent.mkdir(parents=True, exist_ok=True)
     with Image.open(src) as im:
         im = ImageOps.exif_transpose(im)
-        if im.mode != "RGB":
+        if im.mode not in ("RGB", "RGBA"):
             im = im.convert("RGB")
         w, h = im.size
         scale = min(1.0, max_px / float(max(w, h)))
@@ -56,7 +56,7 @@ def build_preview(src: Path, dst: Path, max_px: int = 1400, quality: int = 80) -
         pw, ph = im.size
         if not dst.exists():
             tmp_dst = dst.with_name(f".{dst.name}.tmp")
-            im.save(tmp_dst, format="JPEG", quality=quality, optimize=True, progressive=True)
+            im.save(tmp_dst, format="WEBP", quality=quality, method=6)
             tmp_dst.replace(dst)
     return pw, ph, dst.stat().st_size
 
@@ -443,7 +443,7 @@ def run_publish(args: argparse.Namespace) -> int:
         if not need_o and not need_p:
             return False
 
-        prev_path = previews_dir / f"{item_id:05d}_{Path(filename).stem}.jpg"
+        prev_path = previews_dir / f"{item_id:05d}_{Path(filename).stem}.webp"
         if need_p:
             pw, ph, psize = build_preview(src_path, prev_path, max_px=args.preview_max_px, quality=args.preview_quality)
         else:
