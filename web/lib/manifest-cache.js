@@ -28,6 +28,10 @@ export async function getVerifiedManifest(token, config) {
   for (const p of manifest.photos || []) {
     if (p.o) {
       allowedFiles.set(p.o, { mode: 'original', filename: p.n || `photo_${p.id}.jpg`, ext: p.ext || '' });
+      // Fallback: serve original as preview when no preview exists
+      if (!p.p) {
+        allowedFiles.set(p.o, { mode: 'preview', filename: (p.n || `photo_${p.id}`).replace(/\.[^.]+$/, '') + '_small.jpg', ext: '.jpg' });
+      }
     }
     if (p.p) {
       const stem = (p.n || `photo_${p.id}`).replace(/\.[^.]+$/, '');
