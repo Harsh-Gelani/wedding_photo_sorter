@@ -198,18 +198,27 @@ def drive_share_reader(service, folder_id: str, email: str) -> None:
     )
 
 
+RCLONE_DIR = r"C:\Users\bhagat\Downloads\rclone-v1.76.1-windows-amd64\rclone-v1.76.1-windows-amd64"
+
+
 def rclone_available() -> bool:
+    import os
     import shutil as _sh
-    return _sh.which("rclone") is not None
+    if _sh.which("rclone") is not None:
+        return True
+    return os.path.exists(os.path.join(RCLONE_DIR, "rclone.exe"))
 
 
 def rclone_upload_file(local_path: Path, remote_dest: str) -> bool:
+    import os
     import subprocess
     if not rclone_available():
         raise RuntimeError("rclone not installed. Install from https://rclone.org")
+    env = os.environ.copy()
+    env["PATH"] = RCLONE_DIR + os.pathsep + env.get("PATH", "")
     res = subprocess.run(
         ["rclone", "copy", str(local_path), remote_dest, "--progress"],
-        capture_output=True, text=True,
+        capture_output=True, text=True, env=env,
     )
     return res.returncode == 0
 
