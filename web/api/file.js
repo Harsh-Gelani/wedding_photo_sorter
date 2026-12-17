@@ -31,7 +31,7 @@ export async function GET(request) {
 
     const stream = await fetchDriveStream(id, config, { kind: mode, ext: entry.ext });
     const headers = {
-      'Content-Type': mode === 'preview' ? 'image/jpeg' : stream.contentType || 'application/octet-stream',
+      'Content-Type': stream.contentType || (mode === 'preview' ? 'image/webp' : 'application/octet-stream'),
       'Cache-Control':
         mode === 'preview' && !dl
           ? 'public, max-age=86400, s-maxage=31536000, immutable'
