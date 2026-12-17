@@ -154,6 +154,36 @@ function updateStickyBar() {
   stickyBar.classList.toggle('hidden', selectedIds.size === 0);
 }
 
+let galleryMode = 'matched'; // 'all' | 'all-date' | 'matched' | 'matched-date'
+
+function renderGalleryTabs() {
+  let tabs = document.getElementById('galleryTabs');
+  if (!tabs) {
+    tabs = document.createElement('div');
+    tabs.id = 'galleryTabs';
+    tabs.className = 'toolbar-group';
+    tabs.innerHTML = `
+      <button type="button" class="btn" data-mode="all">All Photos</button>
+      <button type="button" class="btn" data-mode="all-date">By Date</button>
+      <button type="button" class="btn btn-primary" data-mode="matched">Face Matched</button>
+      <button type="button" class="btn" data-mode="matched-date">Face Matched by Date</button>
+    `;
+    const toolbar = document.querySelector('.toolbar');
+    if (toolbar && toolbar.parentNode) {
+      toolbar.parentNode.insertBefore(tabs, toolbar.nextSibling);
+    }
+    tabs.addEventListener('click', (e) => {
+      const btn = e.target.closest('button[data-mode]');
+      if (!btn) return;
+      galleryMode = btn.dataset.mode;
+      [...tabs.children].forEach((b) => {
+        b.classList.toggle('btn-primary', b === btn);
+      });
+      renderMatches();
+    });
+  }
+}
+
 function renderMatches() {
   const thresh = Number(thresholdRange.value);
   thresholdVal.textContent = thresh.toFixed(2);
@@ -169,43 +199,45 @@ function renderMatches() {
   emptyMatches.classList.toggle('hidden', matches.length > 0);
   galleryGrid.innerHTML = '';
 
-  // Group matches by date
-  const byDate = new Map();
-  const allMatched = [];
-  for (const m of matches) {
-    const photo = photoById.get(m.photoId);
-    if (!photo) continue;
-    allMatched.push(m);
-    const d = photo.d || 'Unknown date';
-    if (!byDate.has(d)) byDate.set(d, []);
-    byDate.get(d).push(m);
+  renderGalleryTabs();
+
+  let photosToShow = [];
+  if (galleryMode === 'all' || galleryMode === 'all-date') {
+    photosToShow = [...(manifest.photos || [])].sort((a, b) => {
+      const da = (a.d || '').localeCompare(b.d || '');
+      if (da !== 0) return da;
+      return a.id - b.id;
+    });
+  } else {
+    photosToShow = matches.map((m) => photoById.get(m.photoId)).filter(Boolean);
   }
 
-  // All matches section
-  const allSection = document.createElement('div');
-  allSection.className = 'date-section';
-  const allTitle = document.createElement('h3');
-  allTitle.textContent = `All matched photos (${allMatched.length})`;
-  allSection.appendChild(allTitle);
-  const allGrid = document.createElement('div');
-  allGrid.className = 'gallery-grid';
-  allSection.appendChild(allGrid);
-  galleryGrid.parentNode.insertBefore(allSection, galleryGrid);
-
-  renderMatchCards(allMatched, allGrid);
-
-  // Date-wise sections
-  for (const [date, dateMatches] of byDate.entries()) {
-    const section = document.createElement('div');
-    section.className = 'date-section';
+  if (galleryMode === 'all' || galleryMode === 'matched') {
     const title = document.createElement('h3');
-    title.textContent = `${date} — ${dateMatches.length} photo${dateMatches.length === 1 ? '' : 's'} matched`;
-    section.appendChild(title);
-    const grid = document.createElement('div');
-    grid.className = 'gallery-grid';
-    section.appendChild(grid);
-    galleryGrid.parentNode.insertBefore(section, galleryGrid);
-    renderMatchCards(dateMatches, grid);
+    title.textContent = galleryMode === 'all'
+      ? `All Photos (${photosToShow.length})`
+      : `Face Matched (${photosToShow.length})`;
+    galleryGrid.parentNode.insertBefore(title, galleryGrid);
+    renderMatchCards(photosToShow, galleryGrid);
+  } else {
+    const byDate = new Map();
+    for (const p of photosToShow) {
+      const d = p.d || 'Unknown date';
+      if (!byDate.has(d)) byDate.set(d, []);
+      byDate.get(d).push(p);
+    }
+    for (const [date, datePhotos] of byDate.entries()) {
+      const section = document.createElement('div');
+      section.className = 'date-section';
+      const title = document.createElement('h3');
+      title.textContent = `${date} — ${datePhotos.length} photo${datePhotos.length === 1 ? '' : 's'}`;
+      section.appendChild(title);
+      const grid = document.createElement('div');
+      grid.className = 'gallery-grid';
+      section.appendChild(grid);
+      galleryGrid.parentNode.insertBefore(section, galleryGrid);
+      renderMatchCards(datePhotos, grid);
+    }
   }
 
   updateStickyBar();
@@ -227,12 +259,11 @@ function renderMatchCards(matches, container) {
   }, { rootMargin: '300px' });
 
   for (let i = 0; i < matches.length; i++) {
-    const m = matches[i];
-    const photo = photoById.get(m.photoId);
+    const photo = matches[i];
     if (!photo) continue;
 
     const card = document.createElement('div');
-    card.className = 'photo-card' + (selectedIds.has(m.photoId) ? ' selected' : '');
+    card.className = 'photo-card' + (selectedIds.has(photo.id) ? ' selected' : '');
 
     const img = document.createElement('img');
     img.loading = 'lazy';
@@ -240,27 +271,27 @@ function renderMatchCards(matches, container) {
     img.alt = photo.n || `Photo ${photo.id}`;
     img.dataset.src = fileUrl(photo.p ?? photo.o, 'preview');
     img.addEventListener('click', () => {
-      const idx = currentMatches.findIndex((x) => x.photoId === m.photoId);
+      const idx = currentMatches.findIndex((x) => x.photoId === photo.id);
       if (idx >= 0) openLightbox(idx);
     });
 
     const toggle = document.createElement('button');
     toggle.type = 'button';
     toggle.className = 'select-toggle';
-    toggle.textContent = selectedIds.has(m.photoId) ? '✓' : '+';
+    toggle.textContent = selectedIds.has(photo.id) ? '✓' : '+';
     toggle.setAttribute('aria-label', 'Select photo');
     toggle.addEventListener('click', (e) => {
       e.stopPropagation();
-      if (selectedIds.has(m.photoId)) selectedIds.delete(m.photoId);
-      else selectedIds.add(m.photoId);
-      card.classList.toggle('selected', selectedIds.has(m.photoId));
-      toggle.textContent = selectedIds.has(m.photoId) ? '✓' : '+';
+      if (selectedIds.has(photo.id)) selectedIds.delete(photo.id);
+      else selectedIds.add(photo.id);
+      card.classList.toggle('selected', selectedIds.has(photo.id));
+      toggle.textContent = selectedIds.has(photo.id) ? '✓' : '+';
       updateStickyBar();
     });
 
     const badge = document.createElement('span');
     badge.className = 'score-badge';
-    badge.textContent = `${Math.round(m.score * 100)}%`;
+    badge.textContent = `${Math.round((photo.score || 1) * 100)}%`;
 
     card.append(img, toggle, badge);
     container.appendChild(card);
@@ -302,7 +333,7 @@ function openLightbox(idx) {
 
 function triggerSingleDownload(photo, mode) {
   const a = document.createElement('a');
-  a.href = fileUrl(mode === 'original' ? photo.o : photo.p, mode, true);
+  a.href = fileUrl(mode === 'original' ? photo.o : (photo.p ?? photo.o), mode, true);
   a.download = photo.n || 'photo.jpg';
   document.body.appendChild(a);
   a.click();
@@ -319,7 +350,7 @@ async function downloadSelected(mode) {
 
   const estimatedBytes = ids.reduce((sum, id) => {
     const p = photoById.get(id);
-    return sum + (mode === 'original' ? (p?.os || 5_000_000) : (p?.ps || 200_000));
+    return sum + (p?.os || 5_000_000);
   }, 0);
 
   // Guard mobile browser RAM: skip in-memory ZIP above 180 MB and download sequentially
