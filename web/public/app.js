@@ -45,13 +45,51 @@ let currentMatches = [];
 let selectedIds = new Set();
 let camStream = null;
 let lbIndex = 0;
-let galleryMode = 'matched';
 let selectedDate = '';
 
 function setStatus(msg, isError = false) {
   statusBox.textContent = msg;
   statusBox.classList.toggle('error', isError);
   statusBox.classList.remove('hidden');
+}
+
+let toastTimer = null;
+function toast(msg) {
+  let t = document.getElementById('copyToast');
+  if (!t) {
+    t = document.createElement('div');
+    t.id = 'copyToast';
+    t.className = 'toast';
+    document.body.appendChild(t);
+  }
+  t.textContent = msg;
+  t.classList.add('show');
+  if (toastTimer) clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => t.classList.remove('show'), 1800);
+}
+
+async function copyLink(url) {
+  try {
+    await navigator.clipboard.writeText(url);
+    toast('Link copied');
+    return;
+  } catch (err) {
+    // fall through to fallback
+  }
+  const ta = document.createElement('textarea');
+  ta.value = url;
+  ta.style.position = 'fixed';
+  ta.style.opacity = '0';
+  document.body.appendChild(ta);
+  ta.select();
+  try {
+    document.execCommand('copy');
+    toast('Link copied');
+  } catch {
+    setStatus('Copy blocked by browser', true);
+  } finally {
+    ta.remove();
+  }
 }
 
 function fileUrl(driveId, mode, dl = false) {
@@ -83,15 +121,37 @@ async function ensureModelsAndIndex() {
     );
   }
   if (!faceIndex) {
+    const versionParam = manifest?.indexDriveId ? `&v=${encodeURIComponent(manifest.indexDriveId)}` : '';
+    const indexUrl = `/api/index?f=${encodeURIComponent(fnToken)}${versionParam}`;
+    const cacheKey = manifest?.indexDriveId ? `https://wps.local/index/${manifest.indexDriveId}` : indexUrl;
     jobs.push(
-      fetch(`/api/index?f=${encodeURIComponent(fnToken)}`)
-        .then((r) => {
+      (async () => {
+        let buf = null;
+        try {
+          if ('caches' in window) {
+            const cache = await caches.open('wps-index-v1');
+            const cached = await cache.match(cacheKey);
+            if (cached) buf = await cached.arrayBuffer();
+          }
+        } catch {
+          // ignore cache errors in restricted/private contexts
+        }
+        if (!buf) {
+          const r = await fetch(indexUrl);
           if (!r.ok) throw new Error('Failed to load face index');
-          return r.arrayBuffer();
-        })
-        .then((buf) => {
-          faceIndex = parseIndexBin(buf);
-        })
+          const cloned = r.clone();
+          buf = await r.arrayBuffer();
+          try {
+            if ('caches' in window && manifest?.indexDriveId) {
+              const cache = await caches.open('wps-index-v1');
+              await cache.put(cacheKey, cloned);
+            }
+          } catch {
+            // ignore quota/cache errors
+          }
+        }
+        faceIndex = parseIndexBin(buf);
+      })()
     );
   }
   if (jobs.length) await Promise.all(jobs);
@@ -156,16 +216,14 @@ function updateStickyBar() {
   stickyBar.classList.toggle('hidden', selectedIds.size === 0);
 }
 
-function renderGalleryTabs() {
-  let tabs = document.getElementById('galleryTabs');
-  if (!tabs) {
-    tabs = document.createElement('div');
-    tabs.id = 'galleryTabs';
-    tabs.className = 'toolbar-group';
-    tabs.innerHTML = `
-      <button type="button" class="btn" data-mode="all">All Photos</button>
-      <button type="button" class="btn btn-primary" data-mode="matched">Face Matched</button>
-      <label style="display:inline-flex;align-items:center;gap:6px;margin-left:12px;">
+function renderDateFilter(matchedPhotos) {
+  let filterWrap = document.getElementById('galleryTabs');
+  if (!filterWrap) {
+    filterWrap = document.createElement('div');
+    filterWrap.id = 'galleryTabs';
+    filterWrap.className = 'toolbar-group';
+    filterWrap.innerHTML = `
+      <label style="display:inline-flex;align-items:center;gap:6px;">
         <strong style="font-size:13px;color:var(--muted);">Date:</strong>
         <select id="dateFilter" style="padding:6px 8px;font-size:13px;border-radius:8px;border:1px solid var(--border);background:var(--surface-alt);">
           <option value="">All dates</option>
@@ -174,38 +232,32 @@ function renderGalleryTabs() {
     `;
     const toolbar = document.querySelector('.toolbar');
     if (toolbar && toolbar.parentNode) {
-      toolbar.parentNode.insertBefore(tabs, toolbar.nextSibling);
+      toolbar.parentNode.insertBefore(filterWrap, toolbar.nextSibling);
     }
-    tabs.addEventListener('click', (e) => {
-      const btn = e.target.closest('button[data-mode]');
-      if (!btn) return;
-      galleryMode = btn.dataset.mode;
-      selectedDate = '';
-      const sel = tabs.querySelector('#dateFilter');
-      if (sel) sel.value = '';
-      [...tabs.children].forEach((b) => {
-        if (b.tagName === 'BUTTON') b.classList.toggle('btn-primary', b === btn);
-      });
-      renderMatches();
-    });
-    tabs.querySelector('#dateFilter').addEventListener('change', (e) => {
+    filterWrap.querySelector('#dateFilter').addEventListener('change', (e) => {
       selectedDate = e.target.value;
       renderMatches();
     });
   }
-  const sel = tabs.querySelector('#dateFilter');
+  const sel = filterWrap.querySelector('#dateFilter');
   if (sel) {
     const current = sel.value;
     const dates = new Set();
-    for (const p of manifest.photos || []) { if (p.d) dates.add(p.d); }
-    const existing = [...sel.options].map(o => o.value);
-    const toAdd = [...dates].filter(d => !existing.includes(d));
-    for (const d of toAdd) {
+    for (const p of matchedPhotos) { if (p.d) dates.add(p.d); }
+    sel.innerHTML = '<option value="">All dates</option>';
+    for (const d of [...dates].sort()) {
       const o = document.createElement('option');
-      o.value = d; o.textContent = d;
+      o.value = d;
+      o.textContent = d;
       sel.appendChild(o);
     }
-    if (!dates.has(current)) sel.value = '';
+    if (dates.has(current)) {
+      sel.value = current;
+    } else {
+      sel.value = '';
+      selectedDate = '';
+    }
+    filterWrap.classList.toggle('hidden', dates.size <= 1);
   }
 }
 
@@ -220,19 +272,10 @@ function renderMatches() {
     if (!validSet.has(id)) selectedIds.delete(id);
   }
 
-  matchSummary.textContent = `${matches.length} photo${matches.length === 1 ? '' : 's'} matched`;
-  emptyMatches.classList.toggle('hidden', matches.length > 0);
-  galleryGrid.innerHTML = '';
+  const matchedPhotos = matches.map((m) => photoById.get(m.photoId)).filter(Boolean);
+  renderDateFilter(matchedPhotos);
 
-  renderGalleryTabs();
-
-  let photosToShow = [];
-  if (galleryMode === 'all') {
-    photosToShow = [...(manifest.photos || [])];
-  } else {
-    photosToShow = matches.map((m) => photoById.get(m.photoId)).filter(Boolean);
-  }
-
+  let photosToShow = matchedPhotos;
   if (selectedDate) {
     photosToShow = photosToShow.filter((p) => p.d === selectedDate);
   }
@@ -243,12 +286,13 @@ function renderMatches() {
     return a.id - b.id;
   });
 
-  const title = document.createElement('h3');
   const dateLabel = selectedDate ? ` · ${selectedDate}` : '';
-  title.textContent = galleryMode === 'all'
-    ? `All Photos (${photosToShow.length})${dateLabel}`
-    : `Face Matched (${photosToShow.length})${dateLabel}`;
-  galleryGrid.parentNode.insertBefore(title, galleryGrid);
+  matchSummary.textContent = `${photosToShow.length} photo${photosToShow.length === 1 ? '' : 's'} matched${dateLabel}`;
+  emptyMatches.classList.toggle('hidden', photosToShow.length > 0);
+  galleryGrid.innerHTML = '';
+
+  const staleHeading = document.getElementById('galleryHeading');
+  if (staleHeading) staleHeading.remove();
 
   window.__galleryChunk = 24;
   window.__galleryPhotos = photosToShow;
@@ -312,11 +356,21 @@ function renderChunk(start, count) {
       updateStickyBar();
     });
 
+    const copyBtn = document.createElement('button');
+    copyBtn.type = 'button';
+    copyBtn.className = 'copy-link';
+    copyBtn.textContent = 'Link';
+    copyBtn.setAttribute('aria-label', 'Copy photo link');
+    copyBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      copyLink(fileUrl(photo.p ?? photo.o, 'preview'));
+    });
+
     const badge = document.createElement('span');
     badge.className = 'score-badge';
     badge.textContent = `${Math.round((photo.score || 1) * 100)}%`;
 
-    card.append(img, toggle, badge);
+    card.append(img, toggle, copyBtn, badge);
     frag.appendChild(card);
   }
   galleryGrid.appendChild(frag);
@@ -376,7 +430,7 @@ async function downloadSelected(mode) {
     return sum + (p?.os || 5_000_000);
   }, 0);
 
-  if (estimatedBytes > 180 * 1024 * 1024) {
+  if (mode === 'original' || estimatedBytes > 180 * 1024 * 1024) {
     dlSmallerBtn.disabled = true;
     dlOriginalBtn.disabled = true;
     try {
@@ -403,7 +457,7 @@ async function downloadSelected(mode) {
     for (let i = 0; i < ids.length; i++) {
       const photo = photoById.get(ids[i]);
       dlProgress.textContent = `Fetching ${i + 1} / ${ids.length}...`;
-      const res = await fetch(fileUrl(mode === 'original' ? photo.o : (photo.p ?? photo.o), mode, true));
+      const res = await fetch(fileUrl(photo.p ?? photo.o, 'preview', false));
       if (!res.ok) throw new Error(`Download failed for ${photo.n}`);
       const buf = new Uint8Array(await res.arrayBuffer());
       totalBytes += buf.byteLength;
@@ -502,6 +556,13 @@ el('lbSelect').addEventListener('click', () => {
   else selectedIds.add(pid);
   renderMatches();
   el('lbSelect').textContent = selectedIds.has(pid) ? 'Selected ✓' : 'Select';
+});
+el('lbCopy').addEventListener('click', () => {
+  const m = currentMatches[lbIndex];
+  if (!m) return;
+  const photo = photoById.get(m.photoId);
+  if (!photo) return;
+  copyLink(fileUrl(photo.p ?? photo.o, 'preview'));
 });
 el('lbDlSmall').addEventListener('click', () => triggerSingleDownload(photoById.get(currentMatches[lbIndex].photoId), 'preview'));
 el('lbDlOrig').addEventListener('click', () => triggerSingleDownload(photoById.get(currentMatches[lbIndex].photoId), 'original'));

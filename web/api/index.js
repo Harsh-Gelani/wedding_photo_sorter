@@ -13,10 +13,14 @@ export async function GET(request) {
         headers: { 'Content-Type': 'application/json; charset=utf-8' },
       });
     }
+    const v = url.searchParams.get('v');
+    const isVersioned = Boolean(v && v === manifest.indexDriveId);
     const stream = await fetchDriveStream(manifest.indexDriveId, config, { kind: 'index' });
     const headers = {
       'Content-Type': 'application/octet-stream',
-      'Cache-Control': 'public, max-age=60, s-maxage=60, stale-while-revalidate=300',
+      'Cache-Control': isVersioned
+        ? 'public, max-age=86400, s-maxage=31536000, immutable'
+        : 'public, max-age=300, s-maxage=86400, stale-while-revalidate=604800',
     };
     if (stream.contentLength) headers['Content-Length'] = stream.contentLength;
     return new Response(stream.body, { status: 200, headers });
