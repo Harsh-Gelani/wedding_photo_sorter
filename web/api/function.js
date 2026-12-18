@@ -11,7 +11,7 @@ export async function GET(request) {
       status: 200,
       headers: {
         'Content-Type': 'application/json; charset=utf-8',
-        'Cache-Control': 'public, max-age=60, s-maxage=60, stale-while-revalidate=300',
+        'Cache-Control': 'public, max-age=300, s-maxage=86400, stale-while-revalidate=604800',
       },
     });
   } catch (err) {

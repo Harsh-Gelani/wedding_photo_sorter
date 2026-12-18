@@ -176,8 +176,8 @@ def drive_upload_file(service, local_path: Path, drive_name: str, parent_id: str
     mime, _ = mimetypes.guess_type(local_path.name)
     mime = mime or "application/octet-stream"
     size = local_path.stat().st_size
-    # Use single multipart POST for small files (previews) and 32MB chunks for large originals
-    if size <= 5 * 1024 * 1024 and not existing_id:
+    # Use single multipart POST for files under 50 MB, 32MB chunks for larger originals
+    if size <= 50 * 1024 * 1024 and not existing_id:
         media = MediaFileUpload(str(local_path), mimetype=mime, resumable=False)
     else:
         media = MediaFileUpload(str(local_path), mimetype=mime, resumable=True, chunksize=32 * 1024 * 1024)
@@ -217,7 +217,7 @@ def rclone_upload_file(local_path: Path, remote_dest: str) -> bool:
     env = os.environ.copy()
     env["PATH"] = RCLONE_DIR + os.pathsep + env.get("PATH", "")
     res = subprocess.run(
-        ["rclone", "copy", str(local_path), remote_dest, "--progress"],
+        ["rclone", "copy", str(local_path), remote_dest],
         capture_output=True, text=True, env=env,
     )
     return res.returncode == 0
@@ -555,8 +555,9 @@ def run_publish(args: argparse.Namespace) -> int:
         # Extract date folder from full_path (P:\10=12=26\... -> 10=12=26)
         date = ""
         parts = p.get("full_path", "").replace("\\", "/").split("/")
-        if len(parts) >= 2:
-            date = parts[1]
+        # Subfolder name under the function root (e.g. P:\15=12=26\10=12=LGAN -> "10=12=LGAN")
+        if len(parts) >= 3:
+            date = parts[2]
         photo_items.append(
             {
                 "id": new_id,

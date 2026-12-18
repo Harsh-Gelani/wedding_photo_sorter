@@ -1,4 +1,4 @@
-import { fetchDriveStream, getConfig } from '../lib/auth.js';
+import { getConfig } from '../lib/auth.js';
 import { getVerifiedManifest } from '../lib/manifest-cache.js';
 
 function sanitizeFilename(name) {
@@ -29,22 +29,23 @@ export async function GET(request) {
       });
     }
 
-    const stream = await fetchDriveStream(id, config, { kind: mode, ext: entry.ext });
+    // 302 redirect to Google Drive CDN - images load from Google, not Vercel origin
+    const driveUrl = mode === 'preview' && !dl
+      ? `https://lh3.googleusercontent.com/d/${encodeURIComponent(id)}`
+      : `https://drive.google.com/uc?export=download&id=${encodeURIComponent(id)}`;
     const headers = {
-      'Content-Type': stream.contentType || (mode === 'preview' ? 'image/webp' : 'application/octet-stream'),
       'Cache-Control':
         mode === 'preview' && !dl
           ? 'public, max-age=86400, s-maxage=31536000, immutable'
           : 'private, no-store',
     };
-    if (stream.contentLength) headers['Content-Length'] = stream.contentLength;
     if (dl || mode === 'original') {
       headers['Content-Disposition'] = `attachment; filename="${sanitizeFilename(entry.filename)}"`;
     }
-    return new Response(stream.body, { status: 200, headers });
+    return new Response(null, { status: 302, headers: { ...headers, Location: driveUrl } });
   } catch (err) {
     const status = err.status || 500;
-    return new Response(JSON.stringify({ error: err.message || 'Failed to stream file' }), {
+    return new Response(JSON.stringify({ error: err.message || 'Failed to redirect file' }), {
       status,
       headers: { 'Content-Type': 'application/json; charset=utf-8' },
     });
