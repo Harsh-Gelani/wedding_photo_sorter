@@ -111,7 +111,7 @@ export async function fetchDriveText(fileId, config) {
   return await res.text();
 }
 
-export async function fetchDriveStream(fileId, config, { kind = 'preview', ext = '' } = {}) {
+export async function fetchDriveStream(fileId, config, { kind = 'preview', ext = '', range = null } = {}) {
   if (config.localBundleDir) {
     const target = resolveLocalFile(config.localBundleDir, fileId, kind, ext);
     if (!target || !fs.existsSync(target)) {
@@ -120,14 +120,24 @@ export async function fetchDriveStream(fileId, config, { kind = 'preview', ext =
       throw err;
     }
     const stat = fs.statSync(target);
-    const stream = Readable.toWeb(fs.createReadStream(target));
     const ct = kind === 'index' ? 'application/octet-stream' : 'image/jpeg';
+    if (range && Number.isFinite(range.start) && Number.isFinite(range.end)) {
+      const start = Math.max(0, range.start);
+      const end = Math.min(stat.size - 1, range.end);
+      const stream = Readable.toWeb(fs.createReadStream(target, { start, end }));
+      return { status: 200, body: stream, contentType: ct, contentLength: String(Math.max(0, end - start + 1)) };
+    }
+    const stream = Readable.toWeb(fs.createReadStream(target));
     return { status: 200, body: stream, contentType: ct, contentLength: String(stat.size) };
   }
 
   const token = await getDriveAccessToken(config.serviceAccountJson);
+  const reqHeaders = { Authorization: `Bearer ${token}` };
+  if (range && Number.isFinite(range.start) && Number.isFinite(range.end)) {
+    reqHeaders.Range = `bytes=${range.start}-${range.end}`;
+  }
   const res = await fetch(`https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?alt=media`, {
-    headers: { Authorization: `Bearer ${token}` },
+    headers: reqHeaders,
   });
   if (!res.ok) {
     const err = new Error(`Drive stream failed (${res.status})`);

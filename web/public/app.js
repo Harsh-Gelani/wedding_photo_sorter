@@ -191,17 +191,58 @@ async function ensureModelsAndIndex() {
           // ignore cache errors in restricted/private contexts
         }
         if (!buf) {
-          const r = await fetch(indexUrl);
-          if (!r.ok) throw new Error('Failed to load face index');
-          const cloned = r.clone();
-          buf = await r.arrayBuffer();
-          try {
-            if ('caches' in window && manifest?.indexDriveId) {
-              const cache = await caches.open('wps-index-v1');
-              await cache.put(cacheKey, cloned);
+          const totalFaces = Number(manifest?.totalFaces || 0);
+          const expectedBytes = 16 + totalFaces * 1028;
+          const CHUNK_BYTES = 3_670_016;
+          if (!isLocalBundle() && totalFaces > 0 && expectedBytes > CHUNK_BYTES) {
+            const numParts = Math.ceil(expectedBytes / CHUNK_BYTES);
+            const parts = new Array(numParts);
+            let doneParts = 0;
+            const concurrency = Math.min(4, numParts);
+            let nextPart = 0;
+            async function chunkWorker() {
+              while (nextPart < numParts) {
+                const p = nextPart++;
+                const r = await fetch(`${indexUrl}&part=${p}&cs=${CHUNK_BYTES}`);
+                if (!r.ok) throw new Error(`Failed to load face index part ${p + 1}/${numParts}`);
+                parts[p] = new Uint8Array(await r.arrayBuffer());
+                doneParts += 1;
+                setStatus(`Loading face index (${doneParts}/${numParts})...`);
+              }
             }
-          } catch {
-            // ignore quota/cache errors
+            await Promise.all(Array.from({ length: concurrency }, () => chunkWorker()));
+            const totalLoaded = parts.reduce((s, a) => s + a.byteLength, 0);
+            if (totalLoaded !== expectedBytes) {
+              throw new Error(`Face index size mismatch: ${totalLoaded} != ${expectedBytes}`);
+            }
+            const combined = new Uint8Array(totalLoaded);
+            let offset = 0;
+            for (const partArr of parts) {
+              combined.set(partArr, offset);
+              offset += partArr.byteLength;
+            }
+            buf = combined.buffer;
+            try {
+              if ('caches' in window && manifest?.indexDriveId) {
+                const cache = await caches.open('wps-index-v1');
+                await cache.put(cacheKey, new Response(buf, { headers: { 'Content-Type': 'application/octet-stream' } }));
+              }
+            } catch {
+              // ignore quota/cache errors
+            }
+          } else {
+            const r = await fetch(indexUrl);
+            if (!r.ok) throw new Error('Failed to load face index');
+            const cloned = r.clone();
+            buf = await r.arrayBuffer();
+            try {
+              if ('caches' in window && manifest?.indexDriveId) {
+                const cache = await caches.open('wps-index-v1');
+                await cache.put(cacheKey, cloned);
+              }
+            } catch {
+              // ignore quota/cache errors
+            }
           }
         }
         faceIndex = parseIndexBin(buf);
