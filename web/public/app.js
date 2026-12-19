@@ -112,15 +112,9 @@ function directDownloadUrls(photo, mode) {
   if (isLocalBundle()) {
     return [fileUrl(driveId, mode, true)];
   }
-  if (mode === 'original') {
-    return [
-      `https://drive.usercontent.google.com/download?id=${encodeURIComponent(driveId)}&export=download&confirm=t`,
-      `https://lh3.googleusercontent.com/d/${encodeURIComponent(driveId)}=d`,
-    ];
-  }
   return [
     `https://lh3.googleusercontent.com/d/${encodeURIComponent(driveId)}=d`,
-    `https://drive.usercontent.google.com/download?id=${encodeURIComponent(driveId)}&export=download&confirm=t`,
+    fileUrl(driveId, mode, true),
   ];
 }
 
@@ -197,21 +191,7 @@ async function ensureModelsAndIndex() {
           // ignore cache errors in restricted/private contexts
         }
         if (!buf) {
-          const driveIdxUrl = !isLocalBundle() && manifest?.indexDriveId
-            ? `https://drive.usercontent.google.com/download?id=${encodeURIComponent(manifest.indexDriveId)}&export=download&confirm=t`
-            : null;
-          let r = null;
-          if (driveIdxUrl) {
-            try {
-              const directRes = await fetch(driveIdxUrl);
-              if (directRes.ok) r = directRes;
-            } catch {
-              // fall back to /api/index
-            }
-          }
-          if (!r) {
-            r = await fetch(indexUrl);
-          }
+          const r = await fetch(indexUrl);
           if (!r.ok) throw new Error('Failed to load face index');
           const cloned = r.clone();
           buf = await r.arrayBuffer();
