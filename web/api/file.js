@@ -30,9 +30,14 @@ export async function GET(request) {
     }
 
     // 302 redirect to Google Drive CDN - images load from Google, not Vercel origin
-    const driveUrl = mode === 'preview' && !dl
-      ? `https://lh3.googleusercontent.com/d/${encodeURIComponent(id)}`
-      : `https://drive.google.com/uc?export=download&id=${encodeURIComponent(id)}`;
+    let driveUrl;
+    if (mode === 'preview') {
+      driveUrl = dl
+        ? `https://lh3.googleusercontent.com/d/${encodeURIComponent(id)}=d`
+        : `https://lh3.googleusercontent.com/d/${encodeURIComponent(id)}`;
+    } else {
+      driveUrl = `https://drive.usercontent.google.com/download?id=${encodeURIComponent(id)}&export=download&confirm=t`;
+    }
     const headers = {
       'Cache-Control':
         mode === 'preview' && !dl

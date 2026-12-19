@@ -92,9 +92,69 @@ async function copyLink(url) {
   }
 }
 
+function isLocalBundle() {
+  return Boolean(manifest?.indexDriveId && String(manifest.indexDriveId).startsWith('local_'));
+}
+
 function fileUrl(driveId, mode, dl = false) {
   const u = `/api/file?f=${encodeURIComponent(fnToken)}&id=${encodeURIComponent(driveId)}&mode=${mode}`;
   return dl ? `${u}&dl=1` : u;
+}
+
+function previewSrc(photo) {
+  const id = photo.p ?? photo.o;
+  if (isLocalBundle()) return fileUrl(id, 'preview');
+  return `https://lh3.googleusercontent.com/d/${encodeURIComponent(id)}`;
+}
+
+function directDownloadUrls(photo, mode) {
+  const driveId = mode === 'original' ? photo.o : (photo.p ?? photo.o);
+  if (isLocalBundle()) {
+    return [fileUrl(driveId, mode, true)];
+  }
+  if (mode === 'original') {
+    return [
+      `https://drive.usercontent.google.com/download?id=${encodeURIComponent(driveId)}&export=download&confirm=t`,
+      `https://lh3.googleusercontent.com/d/${encodeURIComponent(driveId)}=d`,
+    ];
+  }
+  return [
+    `https://lh3.googleusercontent.com/d/${encodeURIComponent(driveId)}=d`,
+    `https://drive.usercontent.google.com/download?id=${encodeURIComponent(driveId)}&export=download&confirm=t`,
+  ];
+}
+
+function downloadFilename(photo, mode) {
+  const raw = photo.n || `photo_${photo.id}.jpg`;
+  if (mode === 'original') return raw;
+  const ext = photo.p ? '.webp' : '.jpg';
+  return raw.replace(/\.[^.]+$/, '') + `_small${ext}`;
+}
+
+async function fetchPhotoBlob(photo, mode) {
+  const urls = directDownloadUrls(photo, mode);
+  let lastErr = null;
+  for (const url of urls) {
+    try {
+      const res = await fetch(url);
+      if (res.ok) return await res.blob();
+      lastErr = new Error(`HTTP ${res.status}`);
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+  throw lastErr || new Error(`Download failed for ${photo.n}`);
+}
+
+function saveBlob(blob, filename) {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 10_000);
 }
 
 async function ensureModelsAndIndex() {
@@ -137,7 +197,21 @@ async function ensureModelsAndIndex() {
           // ignore cache errors in restricted/private contexts
         }
         if (!buf) {
-          const r = await fetch(indexUrl);
+          const driveIdxUrl = !isLocalBundle() && manifest?.indexDriveId
+            ? `https://drive.usercontent.google.com/download?id=${encodeURIComponent(manifest.indexDriveId)}&export=download&confirm=t`
+            : null;
+          let r = null;
+          if (driveIdxUrl) {
+            try {
+              const directRes = await fetch(driveIdxUrl);
+              if (directRes.ok) r = directRes;
+            } catch {
+              // fall back to /api/index
+            }
+          }
+          if (!r) {
+            r = await fetch(indexUrl);
+          }
           if (!r.ok) throw new Error('Failed to load face index');
           const cloned = r.clone();
           buf = await r.arrayBuffer();
@@ -336,7 +410,7 @@ function renderChunk(start, count) {
     img.loading = 'lazy';
     img.decoding = 'async';
     img.alt = photo.n || `Photo ${photo.id}`;
-    img.src = fileUrl(photo.p ?? photo.o, 'preview');
+    img.src = previewSrc(photo);
     img.addEventListener('click', () => {
       const idx = currentMatches.findIndex((x) => x.photoId === photo.id);
       if (idx >= 0) openLightbox(idx);
@@ -363,7 +437,7 @@ function renderChunk(start, count) {
     copyBtn.setAttribute('aria-label', 'Copy photo link');
     copyBtn.addEventListener('click', (e) => {
       e.stopPropagation();
-      copyLink(fileUrl(photo.p ?? photo.o, 'preview'));
+      copyLink(new URL(fileUrl(photo.p ?? photo.o, 'preview'), location.href).href);
     });
 
     const badge = document.createElement('span');
@@ -403,87 +477,100 @@ function openLightbox(idx) {
   lbIndex = idx;
   const m = currentMatches[lbIndex];
   const photo = photoById.get(m.photoId);
-  lightboxImg.src = fileUrl(photo.p ?? photo.o, 'preview');
+  lightboxImg.src = previewSrc(photo);
   el('lbSelect').textContent = selectedIds.has(photo.id) ? 'Selected ✓' : 'Select';
   lightbox.classList.remove('hidden');
 }
 
-function triggerSingleDownload(photo, mode) {
-  const a = document.createElement('a');
-  a.href = fileUrl(mode === 'original' ? photo.o : (photo.p ?? photo.o), mode, true);
-  a.download = photo.n || 'photo.jpg';
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
+async function triggerSingleDownload(photo, mode) {
+  if (!photo) return;
+  const name = downloadFilename(photo, mode);
+  dlSmallerBtn.disabled = true;
+  dlOriginalBtn.disabled = true;
+  try {
+    dlProgress.textContent = `Downloading ${name}...`;
+    toast(`Downloading ${name}...`);
+    const blob = await fetchPhotoBlob(photo, mode);
+    saveBlob(blob, name);
+    dlProgress.textContent = '';
+  } catch (err) {
+    const msg = err.message || 'Download failed';
+    dlProgress.textContent = msg;
+    toast(msg);
+  } finally {
+    dlSmallerBtn.disabled = false;
+    dlOriginalBtn.disabled = false;
+  }
 }
 
 async function downloadSelected(mode) {
   const ids = Array.from(selectedIds);
   if (!ids.length) return;
   if (ids.length === 1) {
-    triggerSingleDownload(photoById.get(ids[0]), mode);
+    await triggerSingleDownload(photoById.get(ids[0]), mode);
     return;
   }
 
   const estimatedBytes = ids.reduce((sum, id) => {
     const p = photoById.get(id);
-    return sum + (p?.os || 5_000_000);
+    if (mode === 'preview') return sum + (p?.ps || 250_000);
+    return sum + (p?.os || 12_000_000);
   }, 0);
-
-  if (mode === 'original' || estimatedBytes > 180 * 1024 * 1024) {
-    dlSmallerBtn.disabled = true;
-    dlOriginalBtn.disabled = true;
-    try {
-      for (let i = 0; i < ids.length; i++) {
-        dlProgress.textContent = `Downloading ${i + 1} / ${ids.length}...`;
-        triggerSingleDownload(photoById.get(ids[i]), mode);
-        await new Promise((r) => setTimeout(r, 400));
-      }
-      dlProgress.textContent = '';
-    } finally {
-      dlSmallerBtn.disabled = false;
-      dlOriginalBtn.disabled = false;
-    }
-    return;
-  }
 
   dlSmallerBtn.disabled = true;
   dlOriginalBtn.disabled = true;
   try {
+    if (estimatedBytes > 200 * 1024 * 1024) {
+      for (let i = 0; i < ids.length; i++) {
+        const photo = photoById.get(ids[i]);
+        if (!photo) continue;
+        dlProgress.textContent = `Downloading ${i + 1} / ${ids.length}...`;
+        const blob = await fetchPhotoBlob(photo, mode);
+        saveBlob(blob, downloadFilename(photo, mode));
+        await new Promise((r) => setTimeout(r, 350));
+      }
+      dlProgress.textContent = '';
+      return;
+    }
+
     const zipEntries = {};
     const usedNames = new Map();
     let totalBytes = 0;
+    let completed = 0;
+    const concurrency = Math.min(4, ids.length);
+    let cursor = 0;
 
-    for (let i = 0; i < ids.length; i++) {
-      const photo = photoById.get(ids[i]);
-      dlProgress.textContent = `Fetching ${i + 1} / ${ids.length}...`;
-      const res = await fetch(fileUrl(photo.p ?? photo.o, 'preview', false));
-      if (!res.ok) throw new Error(`Download failed for ${photo.n}`);
-      const buf = new Uint8Array(await res.arrayBuffer());
-      totalBytes += buf.byteLength;
+    async function worker() {
+      while (cursor < ids.length) {
+        const idx = cursor++;
+        const photo = photoById.get(ids[idx]);
+        if (!photo) continue;
+        const blob = await fetchPhotoBlob(photo, mode);
+        const buf = new Uint8Array(await blob.arrayBuffer());
+        totalBytes += buf.byteLength;
 
-      let name = photo.n || `photo_${photo.id}.jpg`;
-      if (mode === 'preview') name = name.replace(/\.[^.]+$/, '') + '_small.jpg';
-      const seen = usedNames.get(name) || 0;
-      usedNames.set(name, seen + 1);
-      if (seen > 0) name = `${photo.id}_${name}`;
-      zipEntries[name] = buf;
+        let name = downloadFilename(photo, mode);
+        const seen = usedNames.get(name) || 0;
+        usedNames.set(name, seen + 1);
+        if (seen > 0) name = `${photo.id}_${name}`;
+        zipEntries[name] = buf;
+
+        completed += 1;
+        dlProgress.textContent = `Fetching ${completed} / ${ids.length}...`;
+      }
     }
+
+    dlProgress.textContent = `Fetching 0 / ${ids.length}...`;
+    await Promise.all(Array.from({ length: concurrency }, () => worker()));
 
     if (typeof window.fflate === 'undefined') {
       throw new Error('ZIP library not loaded');
     }
-    dlProgress.textContent = `Packaging ${Math.round(totalBytes / 1048576)} MB ZIP...`;
+    dlProgress.textContent = `Packaging ${Math.max(1, Math.round(totalBytes / 1048576))} MB ZIP...`;
     const zipped = window.fflate.zipSync(zipEntries, { level: 0 });
-    const blob = new Blob([zipped], { type: 'application/zip' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `${(manifest.name || 'wedding-photos').replace(/[^A-Za-z0-9._-]+/g, '_')}_${mode}.zip`;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    setTimeout(() => URL.revokeObjectURL(url), 10_000);
+    const zipBlob = new Blob([zipped], { type: 'application/zip' });
+    const zipName = `${(manifest.name || 'wedding-photos').replace(/[^A-Za-z0-9._-]+/g, '_')}_${mode}.zip`;
+    saveBlob(zipBlob, zipName);
     dlProgress.textContent = '';
   } catch (err) {
     dlProgress.textContent = err.message || 'Download failed';
@@ -530,7 +617,7 @@ el('rescanBtn').addEventListener('click', () => {
 });
 
 el('selectAllBtn').addEventListener('click', () => {
-  for (const m of currentMatches) selectedIds.add(m.photoId);
+  for (const p of (window.__galleryPhotos || [])) selectedIds.add(p.id);
   renderMatches();
 });
 
@@ -562,7 +649,7 @@ el('lbCopy').addEventListener('click', () => {
   if (!m) return;
   const photo = photoById.get(m.photoId);
   if (!photo) return;
-  copyLink(fileUrl(photo.p ?? photo.o, 'preview'));
+  copyLink(new URL(fileUrl(photo.p ?? photo.o, 'preview'), location.href).href);
 });
 el('lbDlSmall').addEventListener('click', () => triggerSingleDownload(photoById.get(currentMatches[lbIndex].photoId), 'preview'));
 el('lbDlOrig').addEventListener('click', () => triggerSingleDownload(photoById.get(currentMatches[lbIndex].photoId), 'original'));
